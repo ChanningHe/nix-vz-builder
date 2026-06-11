@@ -1,0 +1,19 @@
+#!/bin/sh
+# udhcpc event handler: applies the DHCP lease handed out by the
+# Virtualization.framework NAT (only attached for fixed-output builds).
+case "$1" in
+  bound | renew)
+    /bin/busybox ifconfig "$interface" "$ip" netmask "${subnet:-255.255.255.0}"
+    # $router may list several gateways; route add takes one at a time.
+    for gw in $router; do
+      /bin/busybox route add default gw "$gw" dev "$interface"
+    done
+    : > /etc/resolv.conf
+    for d in $dns; do
+      echo "nameserver $d" >> /etc/resolv.conf
+    done
+    ;;
+  deconfig)
+    /bin/busybox ifconfig "$interface" 0.0.0.0
+    ;;
+esac

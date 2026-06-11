@@ -1,0 +1,6 @@
+.build/
+result
+result-*
+.spike/
+*.o
+.DS_Store

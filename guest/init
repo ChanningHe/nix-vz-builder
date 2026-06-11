@@ -1,0 +1,117 @@
+#!/bin/busybox sh
+# nix-vz-builder guest init (PID 1).
+#
+# Contract with the host CLI:
+#   - virtiofs tag "nix-store" = the host's realStoreDir, mounted at /nix/store
+#   - virtiofs tag "nvb-top"   = the host's topTmpDir, mounted at /nvb/top;
+#     it contains build/ (the build dir, bound to /build = tmpDirInSandbox)
+#     and .nvb/run.sh (host-generated exec script with full env)
+#   - the build's exit code is written to /nvb/top/.nvb/exit-code; the host
+#     treats a missing file as an infrastructure failure
+#   - kernel cmdline flag nvb.rosetta=1 enables the Rosetta binfmt handler
+#     (virtiofs tag "rosetta")
+
+export PATH=/bin
+bb() { /bin/busybox "$@"; }
+
+die() {
+  echo "nvb-init: fatal: $*" >&2
+  bb poweroff -f
+  exit 1
+}
+
+bb mount -t proc proc /proc || die "mount /proc"
+bb mount -t sysfs sys /sys || die "mount /sys"
+bb mount -t devtmpfs dev /dev || die "mount /dev"
+bb mkdir -p /dev/pts /dev/shm
+bb mount -t devpts devpts /dev/pts || die "mount /dev/pts"
+bb mount -t tmpfs -o mode=1777 shm /dev/shm || die "mount /dev/shm"
+bb mount -t tmpfs -o mode=1777 tmp /tmp || die "mount /tmp"
+bb ln -sf /proc/self/fd /dev/fd
+bb ln -sf /proc/self/fd/0 /dev/stdin
+bb ln -sf /proc/self/fd/1 /dev/stdout
+bb ln -sf /proc/self/fd/2 /dev/stderr
+
+# Keep the guest clock slightly ahead of the host (the RTC is truncated to
+# seconds, i.e. up to 1s behind): host-written virtiofs mtimes must never be
+# in the guest's future, or make reports clock skew.
+now=$(bb sed -n 's/.*nvb\.now=\([0-9]*\).*/\1/p' /proc/cmdline)
+if [ -n "$now" ]; then
+  bb date -u -s "@$((now + 1))" >/dev/null 2>&1 \
+    || bb date -u -D %s -s "$((now + 1))" >/dev/null 2>&1 \
+    || echo "nvb-init: warning: failed to set clock" >&2
+fi
+
+bb insmod /lib/modules/fuse.ko || die "insmod fuse"
+bb insmod /lib/modules/virtiofs.ko || die "insmod virtiofs"
+bb insmod /lib/modules/overlay.ko 2>/dev/null
+
+bb mount -t virtiofs nvb-top /nvb/top || die "mount nvb-top share"
+
+# Crash-loop guard. The host clears exit-code and started before each build.
+# If exit-code exists we already finished. If started exists but exit-code
+# does not, a previous boot began a build and never finished (a kernel panic
+# with panic=-1 reset us mid-build) — refuse to rerun in a dirty /build,
+# which could register a corrupt output. A missing exit-code then makes the
+# host report an infrastructure failure instead.
+if [ -f /nvb/top/.nvb/exit-code ] || [ -f /nvb/top/.nvb/started ]; then
+  echo "nvb-init: refusing to rerun (previous boot did not finish cleanly)" >&2
+  bb poweroff -f
+fi
+: > /nvb/top/.nvb/started
+
+bb mount -t virtiofs nix-store /nix/store || die "mount nix-store share"
+bb mount -o bind /nvb/top/build /build || die "bind /build"
+
+if bb grep -q 'nvb\.rosetta=1' /proc/cmdline; then
+  bb mkdir -p /run/rosetta
+  bb mount -t virtiofs rosetta /run/rosetta || die "mount rosetta share"
+  bb mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc \
+    || die "mount binfmt_misc"
+  # Registration string from nixpkgs nixos/modules/virtualisation/rosetta.nix.
+  # The \x escapes are parsed by the kernel, so they must reach
+  # /proc/sys/fs/binfmt_misc/register as literal text.
+  # shellcheck disable=SC2028 — the \x escapes are parsed by the kernel and
+  # must be written literally, in a single write(2): ash builtin echo does
+  # exactly one write and no escape processing.
+  # P (preserve-argv0) keeps the original argv[0]; without it, translated
+  # programs see the full binary path and e.g. GNU test suites comparing
+  # error-message prefixes fail. Rosetta supports P since macOS 13.3.
+  if ! echo ':rosetta:M::\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x3e\x00:\xff\xff\xff\xff\xff\xfe\xfe\x00\x00\x00\x00\xff\xff\xff\xff\xff\xfe\xff\xff\xff:/run/rosetta/rosetta:POCF' \
+    > /proc/sys/fs/binfmt_misc/register
+  then
+    echo "nvb-init: rosetta share contents:" >&2
+    bb ls -l /run/rosetta >&2
+    echo "nvb-init: binfmt filesystems: $(bb grep binfmt /proc/filesystems)" >&2
+    echo "nvb-init: binfmt dir: $(bb ls /proc/sys/fs/binfmt_misc/ 2>&1)" >&2
+    echo "nvb-init: mounts: $(bb grep binfmt /proc/mounts)" >&2
+    echo "nvb-init: dmesg tail: $(bb dmesg | bb tail -3)" >&2
+    die "register rosetta binfmt"
+  fi
+fi
+
+# Loopback always (the Nix sandbox provides it too); NAT uplink only when
+# the host attached a NIC for a fixed-output build.
+bb ip link set lo up 2>/dev/null
+if bb grep -q 'nvb\.net=1' /proc/cmdline; then
+  bb ip link set eth0 up 2>/dev/null
+  if ! bb udhcpc -i eth0 -n -q -f -s /etc/udhcpc.script >/dev/null 2>&1; then
+    echo "nvb-init: warning: DHCP failed, network fetch will not work" >&2
+    bb ip link >&2
+  fi
+  if bb grep -q 'nvb\.debug=1' /proc/cmdline; then
+    echo "nvb-init: network state:" >&2
+    bb ip -4 addr show eth0 >&2
+    bb ip route >&2
+    bb cat /etc/resolv.conf >&2
+  fi
+fi
+
+[ -f /nvb/top/.nvb/run.sh ] || die "missing run.sh"
+
+/bin/sh /nvb/top/.nvb/run.sh
+ec=$?
+
+echo "$ec" > /nvb/top/.nvb/exit-code
+bb sync
+bb poweroff -f
