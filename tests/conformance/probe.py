@@ -19,6 +19,7 @@ Environment:
 """
 
 import os
+import pty
 import resource
 import select
 import shutil
@@ -198,6 +199,12 @@ def build_cores():
     check(cores <= cpus, f"NIX_BUILD_CORES={cores} > nproc={cpus}")
 
 
+def openpty():
+    master, slave = pty.openpty()
+    os.close(slave)
+    os.close(master)
+
+
 def env_roundtrip():
     got = os.environb[b"NVB_ROUNDTRIP"]
     want = read_bytes(os.environ["NVB_ROUNDTRIP_EXPECTED"])
@@ -216,6 +223,7 @@ ENV_PROBES = [
     ("hostname", hostname),
     ("nofile", nofile),
     ("build-cores", build_cores),
+    ("openpty", openpty),
     ("env-roundtrip", env_roundtrip),
     ("arch", arch),
 ]

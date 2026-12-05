@@ -3,7 +3,7 @@ import Virtualization
 
 enum VMConfig {
     /// Assemble the VZ configuration for one ephemeral build VM.
-    static func make(request: BuildRequest, options: Options, network: Bool, console: ConsoleRelay) throws -> VZVirtualMachineConfiguration {
+    static func make(request: BuildRequest, options: Options, control: ControlDir, network: Bool, console: ConsoleRelay) throws -> VZVirtualMachineConfiguration {
         let config = VZVirtualMachineConfiguration()
         config.cpuCount = options.cpus
         config.memorySize = options.memoryBytes
@@ -15,7 +15,7 @@ enum VMConfig {
         // "in the future" and make warns about clock skew. The init sets
         // the clock from this value plus a small lead instead.
         let now = UInt64(Date().timeIntervalSince1970)
-        var commandLine = ["console=hvc0", "panic=-1", "nvb.now=\(now)"]
+        var commandLine = ["console=hvc0", "panic=-1", "nvb.now=\(now)", "nvb.scratch=\(options.scratchBytes)"]
         if options.debug {
             commandLine.append("nvb.debug=1")
         } else {
@@ -28,6 +28,9 @@ enum VMConfig {
             commandLine.append("nvb.net=1")
             let nic = VZVirtioNetworkDeviceConfiguration()
             nic.attachment = VZNATNetworkDeviceAttachment()
+            if let mac = buildUserMACAddress() {
+                nic.macAddress = mac
+            }
             config.networkDevices = [nic]
         }
         bootLoader.commandLine = commandLine.joined(separator: " ")
@@ -44,6 +47,18 @@ enum VMConfig {
 
         config.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
 
+        // Backs the guest's swap only; its contents are worthless after the
+        // build, so the host never needs to flush them.
+        let scratch: VZDiskImageStorageDeviceAttachment
+        do {
+            scratch = try VZDiskImageStorageDeviceAttachment(
+                url: control.scratchImage, readOnly: false,
+                cachingMode: .automatic, synchronizationMode: .none)
+        } catch {
+            throw NVBError("cannot attach scratch image \(control.scratchImage.path): \(error.localizedDescription)")
+        }
+        config.storageDevices = [VZVirtioBlockDeviceConfiguration(attachment: scratch)]
+
         var shares: [VZDirectorySharingDeviceConfiguration] = [
             directoryShare(tag: "nix-store", path: request.realStoreDir, readOnly: false),
             directoryShare(tag: "nvb-top", path: request.topTmpDir, readOnly: false),
@@ -59,6 +74,20 @@ enum VMConfig {
             throw NVBError("invalid VM configuration: \(error.localizedDescription)")
         }
         return config
+    }
+
+    /// Every VM gets a fresh NIC, and a random MAC takes a new DHCP lease from
+    /// the host's /24 pool each time. Under the daemon each concurrent build
+    /// runs as its own build user, so a MAC derived from the euid is never
+    /// online twice and reuses its lease. Any other user (single-user store,
+    /// tests) may run concurrent fetchers under one euid, so it stays random.
+    private static func buildUserMACAddress() -> VZMACAddress? {
+        let uid = geteuid()
+        guard let entry = getpwuid(uid) else { return nil }
+        let name = String(cString: entry.pointee.pw_name)
+        guard name.hasPrefix("_nixbld") || name.hasPrefix("nixbld") else { return nil }
+        let mac = String(format: "02:6e:76:62:%02x:%02x", (uid >> 8) & 0xff, uid & 0xff)
+        return VZMACAddress(string: mac)
     }
 
     private static func directoryShare(tag: String, path: String, readOnly: Bool) -> VZVirtioFileSystemDeviceConfiguration {

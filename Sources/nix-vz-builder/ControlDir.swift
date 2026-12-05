@@ -1,16 +1,20 @@
 import Foundation
 
 /// The control directory `<topTmpDir>/.nvb/` shared with the guest via the
-/// "nvb-top" virtiofs share. The host writes `run.sh`; the guest writes
-/// `exit-code` just before powering off.
+/// "nvb-top" virtiofs share. The host writes `run.sh`, `outputs` (one store
+/// path per line, for the guest's copy-out) and the sparse `scratch.img`
+/// (the guest's swap device); the guest writes `exit-code` just before
+/// powering off.
 struct ControlDir {
     let path: URL
 
     var runScript: URL { path.appendingPathComponent("run.sh") }
     var exitCodeFile: URL { path.appendingPathComponent("exit-code") }
     var startedFile: URL { path.appendingPathComponent("started") }
+    var outputsFile: URL { path.appendingPathComponent("outputs") }
+    var scratchImage: URL { path.appendingPathComponent("scratch.img") }
 
-    static func create(for request: BuildRequest) throws -> ControlDir {
+    static func create(for request: BuildRequest, options: Options) throws -> ControlDir {
         let dir = URL(fileURLWithPath: request.topTmpDir).appendingPathComponent(".nvb")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let control = ControlDir(path: dir)
@@ -18,9 +22,37 @@ struct ControlDir {
         // we can never read a previous run's exit code.
         try? FileManager.default.removeItem(at: control.exitCodeFile)
         try? FileManager.default.removeItem(at: control.startedFile)
-        let script = try makeRunScript(for: request)
+        let script = try makeRunScript(for: request, cpus: options.cpus)
         try script.data(using: .utf8)!.write(to: control.runScript)
+        try makeOutputList(for: request).data(using: .utf8)!.write(to: control.outputsFile)
+        try createSparseFile(at: control.scratchImage, size: options.scratchBytes)
         return control
+    }
+
+    /// The guest (as root) copies each output by its base name from the
+    /// overlay's upper layer into the host store, so every entry must be a
+    /// plain store path name directly under the store dir: no '/', no '.'
+    /// or '..', no newline that would split a line.
+    static func makeOutputList(for request: BuildRequest) throws -> String {
+        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-._?=")
+        let paths = request.outputs.values.sorted()
+        for outputPath in paths {
+            let name = outputPath.dropFirst(request.storeDir.count + 1)
+            guard outputPath.hasPrefix(request.storeDir + "/"),
+                  !name.isEmpty, name.first != ".", name.allSatisfy(allowed.contains) else {
+                throw NVBError("unexpected output path: \(outputPath.debugDescription)")
+            }
+        }
+        return paths.map { $0 + "\n" }.joined()
+    }
+
+    private static func createSparseFile(at url: URL, size: Int) throws {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw NVBError("cannot create scratch image \(url.path)")
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: UInt64(size))
     }
 
     /// The exec script run by the guest init via `/bin/sh`. All quoting is
@@ -31,14 +63,23 @@ struct ControlDir {
     /// beginning with '-' would be read as an env(1) flag (build abort) and
     /// a name containing '=' would mis-split. Such names never occur in real
     /// derivations; reject them rather than emit a broken script.
-    static func makeRunScript(for request: BuildRequest) throws -> String {
+    ///
+    /// NIX_BUILD_CORES is capped at the vCPU count: Nix sets it from the
+    /// host's cores, and that many jobs in a guest with fewer vCPUs and fixed
+    /// memory end in OOM kills. Nix's 0 means "all cores".
+    static func makeRunScript(for request: BuildRequest, cpus: Int) throws -> String {
         for key in request.env.keys {
             guard !key.isEmpty, key.first != "-",
                   !key.contains("="), !key.contains("\n"), !key.contains("\0") else {
                 throw NVBError("invalid environment variable name: \(key.debugDescription)")
             }
         }
-        let env = request.env
+        var environment = request.env
+        if let cores = environment["NIX_BUILD_CORES"] {
+            let requested = Int(cores) ?? 0
+            environment["NIX_BUILD_CORES"] = String(requested > 0 ? min(requested, cpus) : cpus)
+        }
+        let env = environment
             .sorted { $0.key < $1.key }
             .map { shellQuote("\($0.key)=\($0.value)") }
             .joined(separator: " \\\n  ")

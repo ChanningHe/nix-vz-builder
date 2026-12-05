@@ -44,6 +44,24 @@ in
       description = "Guest memory in bytes.";
     };
 
+    scratchBytes = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 32 * 1024 * 1024 * 1024;
+      description = ''
+        Size limit in bytes of the guest's local disk, which holds the build
+        directory and the new outputs until they are copied to the store. It
+        is backed by a sparse file in the build's temporary directory that
+        only takes the space actually written. Builds needing more fail
+        with ENOSPC.
+      '';
+    };
+
+    timeout = lib.mkOption {
+      type = lib.types.ints.unsigned;
+      default = 0;
+      description = "Seconds after which a build VM is stopped and the build fails; 0 means no limit.";
+    };
+
     debug = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -56,7 +74,13 @@ in
       extra-experimental-features = [ "external-builders" ];
       external-builders = builtins.toJSON [{
         inherit (cfg) systems program;
-        args = [ "--guest-dir" "${cfg.guestDir}" "--cpus" (toString cfg.cpus) "--memory-bytes" (toString cfg.memoryBytes) ]
+        args = [
+          "--guest-dir" "${cfg.guestDir}"
+          "--cpus" (toString cfg.cpus)
+          "--memory-bytes" (toString cfg.memoryBytes)
+          "--scratch-bytes" (toString cfg.scratchBytes)
+          "--timeout" (toString cfg.timeout)
+        ]
           ++ lib.optional cfg.debug "--debug";
       }];
     };

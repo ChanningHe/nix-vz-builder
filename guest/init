@@ -2,10 +2,17 @@
 # nix-vz-builder guest init (PID 1).
 #
 # Contract with the host CLI:
-#   - virtiofs tag "nix-store" = the host's realStoreDir, mounted at /nix/store
+#   - virtiofs tag "nix-store" = the host's realStoreDir, mounted at
+#     /nvb/store; it is the lower layer of the overlay at /nix/store, and
+#     only this script writes to it (the copy-out of finished outputs)
 #   - virtiofs tag "nvb-top"   = the host's topTmpDir, mounted at /nvb/top;
-#     it contains build/ (the build dir, bound to /build = tmpDirInSandbox)
-#     and .nvb/run.sh (host-generated exec script with full env)
+#     its build/ is copied into /build (= tmpDirInSandbox) before the build
+#   - /nvb/top/.nvb/run.sh: host-generated exec script with the full env,
+#     run as nixbld (uid 1000, gid 100)
+#   - /nvb/top/.nvb/outputs: the output store paths, one per line
+#   - /dev/vda: sparse scratch image used as swap; kernel cmdline
+#     nvb.scratch=<bytes> sizes the tmpfs at /nvb/local holding /build and
+#     the overlay's upper layer
 #   - the build's exit code is written to /nvb/top/.nvb/exit-code; the host
 #     treats a missing file as an infrastructure failure
 #   - kernel cmdline flag nvb.rosetta=1 enables the Rosetta binfmt handler
@@ -42,26 +49,55 @@ if [ -n "$now" ]; then
     || echo "nvb-init: warning: failed to set clock" >&2
 fi
 
+bb hostname localhost || die "set hostname"
+# shellcheck disable=SC3045 # busybox ash implements ulimit -n
+ulimit -n 1048576 || die "raise open file limit"
+
 bb insmod /lib/modules/fuse.ko || die "insmod fuse"
 bb insmod /lib/modules/virtiofs.ko || die "insmod virtiofs"
-bb insmod /lib/modules/overlay.ko 2>/dev/null
+bb insmod /lib/modules/overlay.ko || die "insmod overlay"
 
 bb mount -t virtiofs nvb-top /nvb/top || die "mount nvb-top share"
 
 # Crash-loop guard. The host clears exit-code and started before each build.
 # If exit-code exists we already finished. If started exists but exit-code
 # does not, a previous boot began a build and never finished (a kernel panic
-# with panic=-1 reset us mid-build) — refuse to rerun in a dirty /build,
-# which could register a corrupt output. A missing exit-code then makes the
-# host report an infrastructure failure instead.
+# with panic=-1 reset us mid-build) — refuse to rerun, which could copy a
+# corrupt output to the host store. A missing exit-code then makes the host
+# report an infrastructure failure instead.
 if [ -f /nvb/top/.nvb/exit-code ] || [ -f /nvb/top/.nvb/started ]; then
   echo "nvb-init: refusing to rerun (previous boot did not finish cleanly)" >&2
   bb poweroff -f
 fi
 : > /nvb/top/.nvb/started
 
-bb mount -t virtiofs nix-store /nix/store || die "mount nix-store share"
-bb mount -o bind /nvb/top/build /build || die "bind /build"
+# The build user must not reach the raw host store, the control files or
+# the scratch device behind the overlay and /build.
+bb chmod 700 /nvb || die "chmod /nvb"
+
+scratch=$(bb sed -n 's/.*nvb\.scratch=\([0-9]*\).*/\1/p' /proc/cmdline)
+[ -n "$scratch" ] || die "missing nvb.scratch on the kernel cmdline"
+bb mkswap /dev/vda >/dev/null || die "mkswap /dev/vda"
+bb swapon /dev/vda || die "swapon /dev/vda"
+bb mount -t tmpfs -o "size=$scratch,mode=755" local /nvb/local \
+  || die "mount /nvb/local"
+
+bb mount -t virtiofs nix-store /nvb/store || die "mount nix-store share"
+bb mkdir /nvb/local/store /nvb/local/work /nvb/local/build \
+  || die "create /nvb/local dirs"
+# The upper dir's owner and mode become those of /nix/store, and only when
+# set before the overlay is mounted. Sticky like the real store: nixbld
+# creates its outputs but cannot remove anything else.
+bb chown 0:100 /nvb/local/store || die "chown upper store"
+bb chmod 1775 /nvb/local/store || die "chmod upper store"
+bb mount -t overlay \
+  -o lowerdir=/nvb/store,upperdir=/nvb/local/store,workdir=/nvb/local/work \
+  overlay /nix/store || die "mount /nix/store overlay"
+
+bb cp -a /nvb/top/build/. /nvb/local/build/ || die "copy build dir"
+bb chown -Rh 1000:100 /nvb/local/build || die "chown build dir"
+bb chmod 700 /nvb/local/build || die "chmod build dir"
+bb mount -o bind /nvb/local/build /build || die "bind /build"
 
 if bb grep -q 'nvb\.rosetta=1' /proc/cmdline; then
   bb mkdir -p /run/rosetta
@@ -107,10 +143,43 @@ if bb grep -q 'nvb\.net=1' /proc/cmdline; then
   fi
 fi
 
-[ -f /nvb/top/.nvb/run.sh ] || die "missing run.sh"
+bb cp /nvb/top/.nvb/run.sh /run/run.sh || die "copy run.sh"
+bb chmod 555 /run/run.sh || die "chmod run.sh"
 
-/bin/sh /nvb/top/.nvb/run.sh
+# Foreground, so $? is the builder's own exit status. chpst aborts rather
+# than run the build as root if it cannot switch to nixbld.
+/bin/busybox chpst -u nixbld:nixbld /bin/sh /run/run.sh </dev/null
 ec=$?
+
+# shellcheck disable=SC2016 # $2 and $4 are awk fields
+if [ "$ec" != 0 ] && bb df -Pk /nvb/local \
+    | bb awk 'NR == 2 { full = $4 * 100 < $2 } END { exit !full }'; then
+  echo "nvb-init: local disk for /build and new outputs is full; raise --scratch-bytes (nix-darwin: scratchBytes)" >&2
+fi
+
+# Outputs live in the overlay's upper layer until here. An output missing
+# there is left to Nix, which reports it.
+if [ "$ec" = 0 ]; then
+  while IFS= read -r out; do
+    name=${out##*/}
+    case $name in ''|.*) die "bad output path in outputs file: $out" ;; esac
+    src=/nvb/local/store/$name
+    [ -e "$src" ] || [ -L "$src" ] || continue
+    if ! bb cp -a "$src" /nvb/store/; then
+      echo "nvb-init: cannot copy output $out to the host store: the host filesystem does not support something in it (see the cp error above)" >&2
+      ec=1
+    fi
+  done < /nvb/top/.nvb/outputs
+fi
+
+# Swap lives on the scratch image on the host disk; a failed write there
+# (e.g. host disk full) can corrupt the build without failing it.
+io_errors=$(bb dmesg | bb grep -E 'I/O error|Write-error on swap-device' | bb tail -n 5)
+if [ -n "$io_errors" ]; then
+  echo "nvb-init: block device errors during the build:" >&2
+  echo "$io_errors" >&2
+  [ "$ec" = 0 ] && ec=1
+fi
 
 echo "$ec" > /nvb/top/.nvb/exit-code
 bb sync

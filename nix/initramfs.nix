@@ -12,7 +12,7 @@
 let
   # Only these modules are =m in the nixpkgs aarch64 kernel; everything else
   # we need (virtio_pci, virtio_console, virtio_blk, virtio_net, binfmt_misc,
-  # ext4) is builtin. insmod order matters: fuse before virtiofs.
+  # tmpfs, swap) is builtin. insmod order matters: fuse before virtiofs.
   modules = [
     "kernel/fs/fuse/fuse.ko.xz"
     "kernel/fs/fuse/virtiofs.ko.xz"
@@ -25,8 +25,8 @@ runCommand "nvb-initramfs"
 } ''
   root=$PWD/root
   mkdir -p $root/bin $root/dev $root/proc $root/sys $root/tmp $root/etc \
-           $root/lib/modules $root/nix/store $root/nvb/top $root/build $root/root \
-           $root/run
+           $root/lib/modules $root/nix/store $root/nvb/top $root/nvb/store \
+           $root/nvb/local $root/build $root/root $root/run
 
   cp ${busyboxStatic}/bin/busybox $root/bin/busybox
   for applet in sh env; do
@@ -44,8 +44,8 @@ runCommand "nvb-initramfs"
   cp ${../guest/udhcpc.script} $root/etc/udhcpc.script
   chmod +x $root/etc/udhcpc.script
 
-  printf 'root:x:0:0:root:/root:/bin/sh\nnixbld:x:1000:100:nixbld:/build:/bin/sh\n' > $root/etc/passwd
-  printf 'root:x:0:\nnixbld:x:100:\n' > $root/etc/group
+  printf 'root:x:0:0:root:/root:/bin/sh\nnixbld:x:1000:100:nixbld:/build:/bin/sh\nnobody:x:65534:65534:nobody:/:/bin/sh\n' > $root/etc/passwd
+  printf 'root:x:0:\nnixbld:x:100:\nnogroup:x:65534:\n' > $root/etc/group
   printf '127.0.0.1 localhost\n::1 localhost\n' > $root/etc/hosts
 
   # Reproducible archive: normalize mtimes, sort entries (filesystem order

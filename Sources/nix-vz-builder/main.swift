@@ -20,10 +20,16 @@ func main() -> Int32 {
     do {
         let options = try Options.parse(Array(CommandLine.arguments.dropFirst()))
         let request = try BuildRequest.load(from: options.buildRequestPath)
-        let control = try ControlDir.create(for: request)
-        let network = request.isFixedOutput(debug: { if options.debug { log($0) } })
+        let attrs = request.structuredAttrs(debug: { if options.debug { log($0) } })
+        // Without /dev/kvm, qemu silently falls back to TCG and a NixOS test
+        // crawls for hours instead of failing.
+        if request.requiredSystemFeatures(structuredAttrs: attrs).contains("kvm") {
+            throw NVBError("derivation requires system feature 'kvm', which this builder does not provide (no nested virtualization in the build VM)")
+        }
+        let control = try ControlDir.create(for: request, options: options)
+        let network = request.isFixedOutput(structuredAttrs: attrs)
         let console = ConsoleRelay()
-        let configuration = try VMConfig.make(request: request, options: options, network: network, console: console)
+        let configuration = try VMConfig.make(request: request, options: options, control: control, network: network, console: console)
         console.start()
         // Always flush buffered guest output, including on VMM-level failure
         // where the tail usually explains the cause.

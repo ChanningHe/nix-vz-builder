@@ -6,6 +6,7 @@ aarch64/stdin-eof PASS
 aarch64/hostname PASS
 aarch64/nofile PASS
 aarch64/build-cores PASS
+aarch64/openpty PASS
 aarch64/env-roundtrip PASS
 aarch64/arch PASS
 aarch64/mode0-create@build PASS
