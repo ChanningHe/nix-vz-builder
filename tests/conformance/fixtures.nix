@@ -33,6 +33,8 @@ let
       mkdir empty bin
       printf '#!/bin/sh\necho tool\n' > bin/tool
       chmod 0555 bin/tool
+      echo unreadable > unreadable
+      chmod 0 unreadable
     '' ];
   };
 
@@ -62,6 +64,32 @@ in
     outputHashAlgo = "sha256";
     outputHash = builtins.hashString "sha256" "offline fod\n";
     args = [ "-c" "echo 'offline fod' > $out" ];
+  };
+
+  # A process the builder leaves behind keeps swapping regular files with
+  # symlinks to a file only root can read. If it outlived the builder, the
+  # copy to the host store would race it: entries go missing and root-only
+  # content lands in the output.
+  e2e-leftover-process = plain aarch64Pkgs "nvb-e2e-leftover-process" {
+    PATH = aarch64Pkgs.lib.makeBinPath [ aarch64Pkgs.coreutils aarch64Pkgs.python3 ];
+    args = [ "-c" ''
+      mkdir "$out"
+      cd "$out"
+      for i in $(seq 400); do
+        echo benign > "f$i"
+        ln -s /nvb/top/.nvb/run.sh "s$i"
+      done
+      python3 -c '
+      import ctypes
+      RENAME_EXCHANGE = 2
+      AT_FDCWD = -100
+      libc = ctypes.CDLL(None)
+      while True:
+          for i in range(1, 401):
+              libc.renameat2(AT_FDCWD, b"f%d" % i, AT_FDCWD, b"s%d" % i, RENAME_EXCHANGE)
+      ' &
+      sleep 0.2
+    '' ];
   };
 
   e2e-feature-reject = featureReject false;

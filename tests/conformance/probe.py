@@ -205,6 +205,28 @@ def openpty():
     os.close(master)
 
 
+def boundary():
+    # Everything init keeps for itself: the raw host store and control files
+    # under /nvb, the scratch device, and kernel knobs.
+    attempts = [
+        ("list /nvb", lambda: os.listdir("/nvb")),
+        ("list /nvb/store", lambda: os.listdir("/nvb/store")),
+        ("read run.sh", lambda: read_bytes("/nvb/top/.nvb/run.sh")),
+        ("read /dev/vda", lambda: read_bytes("/dev/vda")),
+        ("write sysrq-trigger", lambda: write_bytes("/proc/sysrq-trigger", b"h")),
+        ("create in /etc", lambda: write_bytes("/etc/nvb-probe", b"")),
+        ("create in /run", lambda: write_bytes("/run/nvb-probe", b"")),
+    ]
+    allowed = []
+    for what, attempt in attempts:
+        try:
+            attempt()
+            allowed.append(what)
+        except PermissionError:
+            pass
+    check(not allowed, f"build user may: {', '.join(allowed)}")
+
+
 def env_roundtrip():
     got = os.environb[b"NVB_ROUNDTRIP"]
     want = read_bytes(os.environ["NVB_ROUNDTRIP_EXPECTED"])
@@ -224,6 +246,7 @@ ENV_PROBES = [
     ("nofile", nofile),
     ("build-cores", build_cores),
     ("openpty", openpty),
+    ("boundary", boundary),
     ("env-roundtrip", env_roundtrip),
     ("arch", arch),
 ]

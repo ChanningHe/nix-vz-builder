@@ -7,6 +7,7 @@ aarch64/hostname PASS
 aarch64/nofile PASS
 aarch64/build-cores PASS
 aarch64/openpty PASS
+aarch64/boundary PASS
 aarch64/env-roundtrip PASS
 aarch64/arch PASS
 aarch64/mode0-create@build PASS
@@ -33,6 +34,7 @@ x86_64/identity PASS
 x86_64/cp-no-preserve@out PASS
 x86_64/arch PASS
 out-integrity PASS
+leftover-process PASS
 plain-file-output PASS
 multi-output PASS
 offline-fod PASS

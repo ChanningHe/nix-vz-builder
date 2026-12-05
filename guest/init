@@ -151,6 +151,11 @@ bb chmod 555 /run/run.sh || die "chmod run.sh"
 /bin/busybox chpst -u nixbld:nixbld /bin/sh /run/run.sh </dev/null
 ec=$?
 
+# Nothing the builder left running may share the VM with the root-run copy
+# below: it could swap a file for a symlink mid-copy. As PID 1, kill(-1)
+# reaches every process but us.
+kill -KILL -1 2>/dev/null
+
 # shellcheck disable=SC2016 # $2 and $4 are awk fields
 if [ "$ec" != 0 ] && bb df -Pk /nvb/local \
     | bb awk 'NR == 2 { full = $4 * 100 < $2 } END { exit !full }'; then
@@ -165,6 +170,9 @@ if [ "$ec" = 0 ]; then
     case $name in ''|.*) die "bad output path in outputs file: $out" ;; esac
     src=/nvb/local/store/$name
     [ -e "$src" ] || [ -L "$src" ] || continue
+    # The host share refuses to create a file its owner cannot read. Nix
+    # resets modes to 0444/0555 when it registers the output anyway.
+    [ -L "$src" ] || bb chmod -R u+r "$src" || die "make output $name readable"
     if ! bb cp -a "$src" /nvb/store/; then
       echo "nvb-init: cannot copy output $out to the host store: the host filesystem does not support something in it (see the cp error above)" >&2
       ec=1

@@ -114,6 +114,7 @@ integrity_problem() {
   [ "$(readlink "$d/link")" = data ] || { echo "link is not a symlink to data"; return; }
   [ "$(cat "$d/bin/tool" 2>/dev/null)" = "$(printf '#!/bin/sh\necho tool')" ] || { echo "bin/tool missing or wrong"; return; }
   [ -n "$(find "$d/bin/tool" -perm 0555)" ] || { echo "bin/tool mode is not 0555"; return; }
+  [ "$(cat "$d/unreadable" 2>/dev/null)" = unreadable ] || { echo "unreadable (mode 0 in the build) missing or wrong"; return; }
   [ -d "$d/empty" ] || { echo "empty/ missing"; return; }
   [ -z "$(ls -A "$d/empty")" ] || { echo "empty/ is not empty"; return; }
   [ ! -e "$d/.probe" ] || echo "probe scratch dir left in output"
@@ -131,6 +132,22 @@ check_conformance() {
 
   build conformance-x86_64 .#e2e-conformance-x86 >/dev/null || true
   probe_results x86_64 conformance-x86_64
+}
+
+check_leftover_process() {
+  local out files links foreign
+  if ! out=$(build leftover-process .#e2e-leftover-process); then
+    record leftover-process FAIL "$(build_failure leftover-process)"
+    return
+  fi
+  files=$(find "$STORE$out" -type f | wc -l | tr -d ' ')
+  links=$(find "$STORE$out" -type l | wc -l | tr -d ' ')
+  foreign=$(find "$STORE$out" -type f -exec grep -L '^benign$' {} + | wc -l | tr -d ' ')
+  if [ "$files" = 400 ] && [ "$links" = 400 ] && [ "$foreign" = 0 ]; then
+    record leftover-process PASS
+  else
+    record leftover-process FAIL "$files files, $links symlinks, $foreign files with foreign content (want 400, 400, 0)"
+  fi
 }
 
 # check_content <check> <attr> <expected content>
@@ -200,6 +217,7 @@ check_fixture_fail() {
 check_conformance
 check_content plain-file-output e2e-plain-file hi
 check_multi_output
+check_leftover_process
 check_content offline-fod e2e-offline-fod "offline fod"
 check_kvm_rejected env e2e-feature-reject
 check_kvm_rejected structured e2e-feature-reject-structured
