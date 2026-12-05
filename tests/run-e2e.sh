@@ -1,45 +1,236 @@
-#!/bin/bash
-# End-to-end test: build an aarch64-linux derivation through the real VM
-# path against a throwaway chroot store.
+#!/usr/bin/env bash
+# End-to-end test: builds the fixtures in tests/conformance/fixtures.nix
+# through the real VM path against a throwaway store, then compares every
+# check with tests/conformance/expected and prints a summary table.
+#
+# The throwaway store lives on a case-sensitive sparse image under .build/:
+# a case-insensitive store breaks substitution (ncurses terminfo names
+# collide). NVB_E2E_STORE=<dir> uses an existing directory instead; it is
+# wiped first. NVB_E2E_TIMEOUT bounds all store builds together (seconds).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-make build
-GUEST=$(nix build .#guest --no-link --print-out-paths)
-STORE=${NVB_E2E_STORE:-/private/tmp/nvb-e2e-store}
-if [ -e "$STORE" ]; then
-  chmod -R u+w "$STORE" 2>/dev/null || true
-  rm -rf "$STORE"
+EXPECTED=tests/conformance/expected
+WORK=$PWD/.build/e2e
+LOGS=$WORK/logs
+RESULTS=$WORK/results
+IMAGE=$WORK/nvb-e2e.sparseimage
+MOUNTPOINT=$WORK/mnt
+IMAGE_SIZE=20g
+TOTAL_TIMEOUT=${NVB_E2E_TIMEOUT:-1800}
+KILL_GRACE_SECONDS=30
+
+# The host has ssh remote builders; without this x86_64 leaves the machine.
+NIX_BUILD=(nix build --extra-experimental-features 'nix-command flakes' --option builders "")
+
+mounted=""
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup() {
+  if [ -n "$mounted" ]; then
+    if hdiutil detach "$MOUNTPOINT" -quiet || hdiutil detach "$MOUNTPOINT" -force -quiet; then
+      rmdir "$MOUNTPOINT"
+    else
+      echo "e2e: warning: could not detach $MOUNTPOINT" >&2
+    fi
+  fi
+  rm -f "$IMAGE"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "== building host CLI, guest and timeout(1)"
+HOST_CLI=$("${NIX_BUILD[@]}" --no-link --print-out-paths .#host-cli)
+GUEST=$("${NIX_BUILD[@]}" --no-link --print-out-paths .#guest)
+COREUTILS=$("${NIX_BUILD[@]}" --no-link --print-out-paths --inputs-from . nixpkgs#coreutils)
+
+rm -rf "$LOGS" "$RESULTS"
+mkdir -p "$LOGS"
+: >"$RESULTS"
+
+if [ -n "${NVB_E2E_STORE:-}" ]; then
+  STORE=$NVB_E2E_STORE
+  if [ -e "$STORE" ]; then
+    chmod -R u+w "$STORE"
+    rm -rf "$STORE"
+  fi
+else
+  if mount | grep -qF " on $MOUNTPOINT "; then
+    hdiutil detach "$MOUNTPOINT" -force -quiet
+  fi
+  rm -f "$IMAGE"
+  mkdir -p "$MOUNTPOINT"
+  hdiutil create -quiet -size "$IMAGE_SIZE" -type SPARSE -fs 'Case-sensitive APFS' \
+    -volname nvb-e2e "$IMAGE"
+  hdiutil attach -quiet -nobrowse -noautoopen -owners on -mountpoint "$MOUNTPOINT" "$IMAGE"
+  mounted=1
+  STORE=$MOUNTPOINT/store
 fi
 
 EXTERNAL_BUILDERS=$(printf '[{"systems":["aarch64-linux","x86_64-linux"],"program":"%s","args":["--guest-dir","%s","--debug"]}]' \
-  "$PWD/.build/release/nix-vz-builder" "$GUEST")
+  "$HOST_CLI/bin/nix-vz-builder" "$GUEST")
+DEADLINE=$((SECONDS + TOTAL_TIMEOUT))
 
-build_fixture() {
-  nix build --store "$STORE" \
+# build <log-name> <nix build args>...: out paths on stdout, log in $LOGS.
+build() {
+  local log=$LOGS/$1.log left=$((DEADLINE - SECONDS))
+  shift
+  echo "== building $*" >&2
+  if [ "$left" -le 0 ]; then
+    echo "e2e: total timeout of ${TOTAL_TIMEOUT}s used up" >"$log"
+    return 124
+  fi
+  "$COREUTILS/bin/timeout" --kill-after="$KILL_GRACE_SECONDS" "$left" \
+    "${NIX_BUILD[@]}" --store "$STORE" \
     --extra-experimental-features external-builders \
     --option external-builders "$EXTERNAL_BUILDERS" \
-    --option builders "" \
     --print-build-logs --no-link --print-out-paths \
-    ".#$1"
+    "$@" 2>"$log"
 }
 
-check_fixture() {
-  local attr=$1 expected=$2 out arch
-  out=$(build_fixture "$attr")
+record() {
+  local name=$1 result=$2 detail=${3:-}
+  printf '%s %s %s\n' "$name" "$result" "$detail" >>"$RESULTS"
+  printf 'CHECK %s %s %s\n' "$name" "$result" "$detail"
+}
+
+build_failure() {
+  echo "build failed: $(grep -m1 'error:' "$LOGS/$1.log" || tail -n 1 "$LOGS/$1.log")"
+}
+
+# probe_results <system> <log-name>: record the PROBE lines of a build log.
+probe_results() {
+  local system=$1 name result detail
+  while read -r name result detail; do
+    record "$system/$name" "$result" "$detail"
+  done < <(sed -nE 's/.*PROBE ([^ ]+ (PASS|FAIL).*)$/\1/p' "$LOGS/$2.log" | awk '!seen[$1]++')
+}
+
+# Prints what is wrong with the conformance output tree, nothing if it is right.
+integrity_problem() {
+  local d=$1
+  [ "$(cat "$d/data" 2>/dev/null)" = data ] || { echo "data missing or wrong"; return; }
+  [ "$(cat "$d/data-hardlink" 2>/dev/null)" = data ] || { echo "data-hardlink missing or wrong"; return; }
+  [ "$(readlink "$d/link")" = data ] || { echo "link is not a symlink to data"; return; }
+  [ "$(cat "$d/bin/tool" 2>/dev/null)" = "$(printf '#!/bin/sh\necho tool')" ] || { echo "bin/tool missing or wrong"; return; }
+  [ -n "$(find "$d/bin/tool" -perm 0555)" ] || { echo "bin/tool mode is not 0555"; return; }
+  [ -d "$d/empty" ] || { echo "empty/ missing"; return; }
+  [ -z "$(ls -A "$d/empty")" ] || { echo "empty/ is not empty"; return; }
+  [ ! -e "$d/.probe" ] || echo "probe scratch dir left in output"
+}
+
+check_conformance() {
+  local out problem
+  if out=$(build conformance-aarch64 .#e2e-conformance); then
+    problem=$(integrity_problem "$STORE$out")
+    if [ -z "$problem" ]; then record out-integrity PASS; else record out-integrity FAIL "$problem"; fi
+  else
+    record out-integrity FAIL "$(build_failure conformance-aarch64)"
+  fi
+  probe_results aarch64 conformance-aarch64
+
+  build conformance-x86_64 .#e2e-conformance-x86 >/dev/null || true
+  probe_results x86_64 conformance-x86_64
+}
+
+# check_content <check> <attr> <expected content>
+check_content() {
+  local out
+  if ! out=$(build "$1" ".#$2"); then
+    record "$1" FAIL "$(build_failure "$1")"
+  elif [ ! -f "$STORE$out" ] || [ "$(cat "$STORE$out")" != "$3" ]; then
+    record "$1" FAIL "$out is not a file containing '$3'"
+  else
+    record "$1" PASS
+  fi
+}
+
+check_multi_output() {
+  local outs contents
+  if ! outs=$(build multi-output '.#e2e-multi-output^*'); then
+    record multi-output FAIL "$(build_failure multi-output)"
+    return
+  fi
+  contents=$(for p in $outs; do cat "$STORE$p"; done | sort | tr '\n' ' ')
+  if [ "$contents" = "dev out " ]; then record multi-output PASS; else record multi-output FAIL "outputs hold '$contents'"; fi
+}
+
+# Nix only hands a kvm derivation to a builder whose system-features list
+# kvm; claim it so the request reaches nix-vz-builder, which must refuse.
+check_kvm_rejected() {
+  local name=kvm-rejected@$1 log=kvm-$1
+  if build "$log" --option extra-system-features kvm ".#$2" >/dev/null; then
+    record "$name" FAIL "build succeeded"
+  elif grep -q 'nix-vz-builder:.*kvm' "$LOGS/$log.log"; then
+    record "$name" PASS
+  else
+    record "$name" FAIL "no nix-vz-builder error mentioning kvm; $(build_failure "$log")"
+  fi
+}
+
+check_fixture_arch() {
+  local out arch
+  if ! out=$(build "$1" ".#$2"); then
+    record "$1" FAIL "$(build_failure "$1")"
+    return
+  fi
   arch=$(cat "$STORE$out/arch")
-  echo "--- $attr: $out (arch: $arch)"
-  [ "$arch" = "$expected" ] || { echo "FAIL: $attr expected '$expected', got '$arch'"; exit 1; }
+  if [ "$arch" = "$3" ]; then record "$1" PASS; else record "$1" FAIL "arch is '$arch'"; fi
 }
 
-check_fixture e2e-fixture aarch64
-check_fixture e2e-fixture-x86 x86_64
+# The build must fail with the builder's exit code, and the last log line
+# before exit must survive the console drain.
+check_fixture_fail() {
+  local log=$LOGS/fixture-fail.log
+  local rc=0
+  build fixture-fail .#e2e-fail >/dev/null || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    record fixture-fail FAIL "build succeeded"
+  elif [ "$rc" -eq 124 ]; then
+    record fixture-fail FAIL "$(build_failure fixture-fail)"
+  elif ! grep -q FINAL_LINE_BEFORE_FAILURE "$log"; then
+    record fixture-fail FAIL "lost tail output"
+  elif ! grep -q "exit code 7" "$log"; then
+    record fixture-fail FAIL "wrong or missing exit code"
+  else
+    record fixture-fail PASS
+  fi
+}
 
-# Failure path: build must fail with the builder's exit code, and the last
-# log line before exit must survive the console drain.
-echo "--- e2e-fail: expecting exit 7 + tail line"
-fail_log=$(build_fixture e2e-fail 2>&1 || true)
-echo "$fail_log" | grep -q "FINAL_LINE_BEFORE_FAILURE" || { echo "FAIL: lost tail output"; exit 1; }
-echo "$fail_log" | grep -q "exit code 7" || { echo "FAIL: wrong/missing exit code"; exit 1; }
+check_conformance
+check_content plain-file-output e2e-plain-file hi
+check_multi_output
+check_content offline-fod e2e-offline-fod "offline fod"
+check_kvm_rejected env e2e-feature-reject
+check_kvm_rejected structured e2e-feature-reject-structured
+check_fixture_arch fixture-aarch64 e2e-fixture aarch64
+check_fixture_arch fixture-x86_64 e2e-fixture-x86 x86_64
+check_fixture_fail
 
-echo "PASS"
+echo
+echo "== summary (logs in $LOGS)"
+status=0
+awk '
+  NR == FNR {
+    if ($0 ~ /^#/ || NF == 0) next
+    want[$1] = $2; order[++n] = $1; next
+  }
+  !($1 in got) { got[$1] = $2; detail[$1] = substr($0, length($1) + length($2) + 3, 100) }
+  END {
+    fmt = "%-36s %-8s %-8s %s\n"
+    printf fmt, "CHECK", "EXPECTED", "ACTUAL", "DETAIL"
+    for (i = 1; i <= n; i++) {
+      name = order[i]; actual = (name in got) ? got[name] : "MISSING"
+      if (actual == want[name]) ok++; else bad++
+      printf fmt, name, want[name], actual, detail[name]
+    }
+    for (name in got) if (!(name in want)) {
+      bad++
+      printf fmt, name, "UNLISTED", got[name], detail[name]
+    }
+    printf "\n%d of %d checks as expected\n", ok, n
+    exit (bad > 0)
+  }
+' "$EXPECTED" "$RESULTS" || status=1
+echo "total time: ${SECONDS}s"
+exit "$status"

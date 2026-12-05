@@ -1,0 +1,42 @@
+# <check> <PASS|FAIL>: the result tests/run-e2e.sh requires for each check.
+# <system>/<probe> rows come from probe.py inside the guest; <probe>@<dir>
+# runs the probe in /build or in $out. The other rows are host-side checks.
+aarch64/identity PASS
+aarch64/stdin-eof PASS
+aarch64/hostname PASS
+aarch64/nofile PASS
+aarch64/build-cores PASS
+aarch64/env-roundtrip PASS
+aarch64/arch PASS
+aarch64/mode0-create@build PASS
+aarch64/mode0-create@out PASS
+aarch64/piped-patch@build PASS
+aarch64/piped-patch@out PASS
+aarch64/cp-no-preserve@build PASS
+aarch64/cp-no-preserve@out PASS
+aarch64/o-tmpfile@build PASS
+aarch64/o-tmpfile@out PASS
+aarch64/non-utf8-name@build PASS
+aarch64/unicode-norm@build PASS
+aarch64/case-sensitive@build PASS
+aarch64/case-sensitive@out PASS
+aarch64/fifo@build PASS
+aarch64/fifo@out PASS
+aarch64/hardlink@build PASS
+aarch64/hardlink@out PASS
+aarch64/symlink@build PASS
+aarch64/symlink@out PASS
+aarch64/socket-chmod@build PASS
+aarch64/socket-chmod@out PASS
+x86_64/identity PASS
+x86_64/cp-no-preserve@out PASS
+x86_64/arch PASS
+out-integrity PASS
+plain-file-output PASS
+multi-output PASS
+offline-fod PASS
+kvm-rejected@env PASS
+kvm-rejected@structured PASS
+fixture-aarch64 PASS
+fixture-x86_64 PASS
+fixture-fail PASS

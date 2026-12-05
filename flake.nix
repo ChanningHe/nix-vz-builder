@@ -58,6 +58,9 @@
             PATH = "${linuxPkgs.coreutils}/bin";
             args = [ "-c" "echo FINAL_LINE_BEFORE_FAILURE; exit 7" ];
           };
+        } // import ./tests/conformance/fixtures.nix {
+          aarch64Pkgs = linuxPkgs;
+          x86_64Pkgs = nixpkgs.legacyPackages.x86_64-linux;
         });
 
       darwinModules.default = import ./nix/darwin-module.nix {
