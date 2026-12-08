@@ -21,6 +21,8 @@ Environment:
     NVB_BUILDER_ARGV0       the builder's $0
 """
 
+import ctypes
+import errno
 import os
 import pty
 import resource
@@ -37,6 +39,11 @@ STDIN_WAIT_SECONDS = 2
 MIN_NOFILE = 65536
 SANDBOX_UID = 1000
 SANDBOX_GID = 100
+SECCOMP_MODE_FILTER = 2
+AT_FDCWD = -100
+# aarch64 numbers; the build must fall back to the older xattr calls.
+XATTRAT_SYSCALLS = {"setxattrat": 463, "getxattrat": 464,
+                    "listxattrat": 465, "removexattrat": 466}
 # NixOS's defaults, which Nix's Linux builders run under; ASLR is off there
 # because Nix sets ADDR_NO_RANDOMIZE for every builder.
 SYSCTLS = {
@@ -76,6 +83,16 @@ def read_bytes(path):
 def write_bytes(path, data):
     with open(path, "wb") as f:
         f.write(data)
+
+
+def expect_errno(want, what, attempt):
+    try:
+        attempt()
+    except OSError as e:
+        check(e.errno == want,
+              f"{what}: {errno.errorcode.get(e.errno, e.errno)}, want {errno.errorcode[want]}")
+        return
+    raise ProbeFailure(f"{what} succeeded, want {errno.errorcode[want]}")
 
 
 # Filesystem probes. Each runs with a fresh empty directory as cwd.
@@ -175,12 +192,23 @@ FS_PROBES = [
 # Environment probes.
 
 def identity():
-    uid, gid = os.getuid(), os.getgid()
     with open("/proc/self/status") as f:
-        status = dict(line.split(":", 1) for line in f if ":" in line)
-    capeff = int(status["CapEff"].strip(), 16)
-    check((uid, gid, capeff) == (SANDBOX_UID, SANDBOX_GID, 0),
-          f"uid={uid} gid={gid} CapEff={capeff:#x}")
+        status = {k: v.strip() for k, v in
+                  (line.split(":", 1) for line in f if ":" in line)}
+    wrong = []
+    for field, want in (("Uid", SANDBOX_UID), ("Gid", SANDBOX_GID)):
+        if status[field].split() != [str(want)] * 4:
+            wrong.append(f"{field}={status[field].split()}")
+    if status["Groups"]:
+        wrong.append(f"Groups={status['Groups']}")
+    for field in ("CapInh", "CapPrm", "CapEff", "CapAmb"):
+        if int(status[field], 16):
+            wrong.append(f"{field}={status[field]}")
+    if status["NoNewPrivs"] != "1":
+        wrong.append(f"NoNewPrivs={status['NoNewPrivs']}")
+    if status["Seccomp"] != str(SECCOMP_MODE_FILTER):
+        wrong.append(f"Seccomp={status['Seccomp']}")
+    check(not wrong, " ".join(wrong))
     write_bytes("owner-probe", b"")
     owner = os.stat("owner-probe").st_uid
     os.unlink("owner-probe")
@@ -313,6 +341,62 @@ def argv0():
     check(got == "bash", f"builder argv[0] is {got!r}")
 
 
+def xattr_hidden():
+    # On Linux, store files have no extended attributes; the host's (e.g.
+    # com.apple.provenance) must not show through the shared store.
+    store_file = os.path.realpath(sys.executable)
+    attrs = os.listxattr(store_file)
+    check(attrs == [], f"listxattr {store_file}: {attrs}")
+    expect_errno(errno.ENOTSUP, "getxattr com.apple.provenance",
+                 lambda: os.getxattr(store_file, "com.apple.provenance"))
+    write_bytes("xattr-probe", b"")
+    try:
+        expect_errno(errno.ENOTSUP, "setxattr",
+                     lambda: os.setxattr("xattr-probe", "user.nvb", b"x"))
+        expect_errno(errno.ENOTSUP, "removexattr",
+                     lambda: os.removexattr("xattr-probe", "user.nvb"))
+        sh(f"cp --preserve=xattr -- '{store_file}' xattr-copy")
+    finally:
+        for name in ("xattr-probe", "xattr-copy"):
+            if os.path.lexists(name):
+                os.unlink(name)
+
+
+def setuid_chmod():
+    write_bytes("chmod-probe", b"")
+    try:
+        for mode in (0o4755, 0o2755):
+            expect_errno(errno.EPERM, f"chmod {mode:o}",
+                         lambda: os.chmod("chmod-probe", mode))
+        expect_errno(errno.EPERM, "chmod 4755 without following symlinks",
+                     lambda: os.chmod("chmod-probe", 0o4755, follow_symlinks=False))
+        fd = os.open("chmod-probe", os.O_RDONLY)
+        try:
+            expect_errno(errno.EPERM, "fchmod 4755", lambda: os.fchmod(fd, 0o4755))
+        finally:
+            os.close(fd)
+        for mode in (0o1755, 0o755):
+            os.chmod("chmod-probe", mode)
+            got = stat.S_IMODE(os.stat("chmod-probe").st_mode)
+            check(got == mode, f"chmod {mode:o} left mode {got:o}")
+    finally:
+        os.unlink("chmod-probe")
+
+
+def xattrat_enosys():
+    libc = ctypes.CDLL(None, use_errno=True)
+    wrong = []
+    for name, nr in XATTRAT_SYSCALLS.items():
+        ctypes.set_errno(0)
+        # Arguments every one of the four accepts without side effects.
+        rc = libc.syscall(ctypes.c_long(nr), ctypes.c_long(AT_FDCWD), b".",
+                          ctypes.c_long(0), b"user.nvb", None, ctypes.c_long(0))
+        err = ctypes.get_errno()
+        if rc != -1 or err != errno.ENOSYS:
+            wrong.append(f"{name}: rc={rc} {errno.errorcode.get(err, err)}")
+    check(not wrong, ", ".join(wrong))
+
+
 ENV_PROBES = [
     ("identity", identity),
     ("stdin-eof", stdin_eof),
@@ -330,6 +414,9 @@ ENV_PROBES = [
     ("sysctl", sysctl),
     ("tmp-on-scratch", tmp_on_scratch),
     ("argv0", argv0),
+    ("xattr-hidden", xattr_hidden),
+    ("setuid-chmod", setuid_chmod),
+    ("xattrat-enosys", xattrat_enosys),
 ]
 
 

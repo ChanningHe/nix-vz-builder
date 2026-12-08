@@ -17,6 +17,9 @@ aarch64/scratch PASS
 aarch64/sysctl PASS
 aarch64/tmp-on-scratch PASS
 aarch64/argv0 PASS
+aarch64/xattr-hidden PASS
+aarch64/setuid-chmod PASS
+aarch64/xattrat-enosys PASS
 aarch64/mode0-create@build PASS
 aarch64/mode0-create@out PASS
 aarch64/piped-patch@build PASS
@@ -38,6 +41,8 @@ aarch64/symlink@out PASS
 aarch64/socket-chmod@build PASS
 aarch64/socket-chmod@out PASS
 x86_64/identity PASS
+x86_64/xattr-hidden PASS
+x86_64/setuid-chmod PASS
 x86_64/cp-no-preserve@out PASS
 x86_64/arch PASS
 out-integrity PASS

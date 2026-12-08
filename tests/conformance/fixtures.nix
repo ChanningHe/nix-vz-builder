@@ -52,7 +52,7 @@ let
 in
 {
   e2e-conformance = conformance aarch64Pkgs "aarch64" "";
-  e2e-conformance-x86 = conformance x86_64Pkgs "x86_64" "identity cp-no-preserve@out arch";
+  e2e-conformance-x86 = conformance x86_64Pkgs "x86_64" "identity xattr-hidden setuid-chmod cp-no-preserve@out arch";
 
   # Ends with a program whose files the kernel releases a moment after it
   # exits: what the quiet-shutdown check needs to catch a guest that powers
@@ -200,15 +200,14 @@ in
     nvbEmpty = "";
   };
 
-  # Extended attributes the build sets must not reach the host store, where
-  # later builds could read them. The content is unique so that store
-  # optimisation cannot swap the file for a link to another one.
+  # The copy to the host store must add no extended attributes, which later
+  # builds would read from the store; the build itself cannot set any (the
+  # xattr-hidden probe). The content is unique so that store optimisation
+  # cannot swap the file for a link to another one.
   e2e-output-xattr = plain aarch64Pkgs "nvb-e2e-output-xattr" {
-    PATH = aarch64Pkgs.lib.makeBinPath [ aarch64Pkgs.coreutils aarch64Pkgs.python3 ];
     args = [ "-c" ''
       mkdir "$out"
-      echo "carries user.nvb" > "$out"/f
-      python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.nvb", b"leak")' "$out"/f
+      echo "output-xattr fixture" > "$out"/f
     '' ];
   };
 

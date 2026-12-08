@@ -8,7 +8,7 @@
 #   - virtiofs tag "nvb-top"   = the host's topTmpDir, mounted at /nvb/top;
 #     its build/ is copied into /build (= tmpDirInSandbox) before the build
 #   - /nvb/top/.nvb/run.sh: host-generated exec script with the full env,
-#     run as nixbld (uid 1000, gid 100)
+#     run as nixbld (uid 1000, gid 100) under a seccomp filter
 #   - /nvb/top/.nvb/outputs: the output store paths, one per line
 #   - /dev/vda: sparse scratch image used as swap; kernel cmdline
 #     nvb.scratch=<bytes> sizes the tmpfs at /nvb/local holding /build, /tmp
@@ -172,9 +172,12 @@ for setting in vm/max_map_count=1048576 \
     || die "set sysctl ${setting%%=*}"
 done
 
-# Foreground, so $? is the builder's own exit status. chpst aborts rather
-# than run the build as root if it cannot switch to nixbld.
-/bin/busybox chpst -u nixbld:nixbld /bin/sh /run/run.sh </dev/null
+# Foreground, so $? is the builder's own exit status. setpriv installs the
+# seccomp filter while still root, then drops to nixbld with no groups and
+# no capabilities; it execs the builder only if every step succeeded.
+/nvb/glibc/ld-linux-aarch64.so.1 --library-path /nvb/glibc /nvb/glibc/setpriv \
+  --reuid 1000 --regid 100 --clear-groups --no-new-privs \
+  --seccomp-filter /nvb/seccomp.bpf /bin/sh /run/run.sh </dev/null
 ec=$?
 
 # Nothing the builder left running may share the VM with the root-run copy
