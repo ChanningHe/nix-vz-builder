@@ -31,7 +31,7 @@
 
           guest-initramfs = pkgs.callPackage ./nix/initramfs.nix {
             busyboxStatic = linuxPkgs.pkgsStatic.busybox;
-            coreutilsStatic = linuxPkgs.pkgsStatic.coreutils;
+            muslPkgs = linuxPkgs.pkgsMusl;
             kernelModules = linuxPkgs.linux.modules;
           };
 

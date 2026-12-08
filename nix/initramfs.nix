@@ -1,5 +1,5 @@
 # Builds the guest initramfs on the macOS host. Every Linux artifact that
-# goes in (static busybox and GNU coreutils, kernel modules) comes from the
+# goes in (static busybox, musl coreutils, kernel modules) comes from the
 # binary cache, so no Linux builder is needed to bootstrap the builder
 # itself.
 { lib
@@ -7,7 +7,7 @@
 , cpio
 , xz
 , busyboxStatic
-, coreutilsStatic
+, muslPkgs
 , kernelModules
 }:
 
@@ -36,9 +36,28 @@ runCommand "nvb-initramfs"
   # lacks: env sets the builder's argv[0] (-a), cp keeps holes and drops
   # xattrs when init copies outputs out. Only init uses cp, so it sits in
   # /nvb, which is root-only at run time.
-  cp ${coreutilsStatic}/bin/coreutils $root/bin/coreutils
-  ln -s coreutils $root/bin/env
-  ln -s /bin/coreutils $root/nvb/bin/cp
+  #
+  # The musl build, because Hydra always has it (the musl bootstrap gates
+  # the unstable channels) while nothing builds pkgsStatic.coreutils; and
+  # not the glibc one, whose execvp runs a file the kernel rejects with
+  # ENOEXEC as a shell script. It is dynamic, so it is started through its
+  # loader from a private directory: at the standard loader path, unpatched
+  # musl programs would run here but not in the Nix sandbox.
+  tools=$root/lib/nvb
+  mkdir -p $tools
+  cp -L ${muslPkgs.coreutils}/bin/coreutils $tools/coreutils
+  cp -L ${muslPkgs.musl}/lib/ld-musl-aarch64.so.1 $tools/ld-musl-aarch64.so.1
+  cp -L ${lib.getLib muslPkgs.gmp}/lib/libgmp.so.10 $tools/libgmp.so.10
+  cp -L ${lib.getLib muslPkgs.acl}/lib/libacl.so.1 $tools/libacl.so.1
+  cp -L ${lib.getLib muslPkgs.attr}/lib/libattr.so.1 $tools/libattr.so.1
+  chmod 0755 $tools/*
+  cat > $tools/run <<'EOF2'
+#!/bin/sh
+exec /lib/nvb/ld-musl-aarch64.so.1 --library-path /lib/nvb /lib/nvb/coreutils --coreutils-prog="''${0##*/}" "$@"
+EOF2
+  chmod 0755 $tools/run
+  ln -s /lib/nvb/run $root/bin/env
+  ln -s /lib/nvb/run $root/nvb/bin/cp
 
   kver=$(ls ${kernelModules}/lib/modules)
   ${lib.concatMapStringsSep "\n" (m: ''
