@@ -67,9 +67,18 @@ let
   ];
   littleEndian = width: n:
     if width == 0 then [ ] else [ (lib.mod n 256) ] ++ littleEndian (width - 1) (n / 256);
+  inRange = n: bound: 0 <= n && n < bound;
   rowBytes = row:
-    littleEndian 2 (lib.elemAt row 0) ++ [ (lib.elemAt row 1) (lib.elemAt row 2) ]
-    ++ littleEndian 4 (lib.elemAt row 3);
+    let
+      code = lib.elemAt row 0;
+      jt = lib.elemAt row 1;
+      jf = lib.elemAt row 2;
+      k = lib.elemAt row 3;
+    in
+    assert lib.assertMsg
+      (inRange code 65536 && inRange jt 256 && inRange jf 256 && inRange k 4294967296)
+      "seccomp filter row [ ${toString row} ] does not fit struct sock_filter";
+    littleEndian 2 code ++ [ jt jf ] ++ littleEndian 4 k;
   # printf escapes, one \xNN per byte.
   seccompBytes = lib.concatMapStrings
     (b: "\\x" + lib.fixedWidthString 2 "0" (lib.toHexString b))

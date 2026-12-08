@@ -200,14 +200,17 @@ in
     nvbEmpty = "";
   };
 
-  # The copy to the host store must add no extended attributes, which later
-  # builds would read from the store; the build itself cannot set any (the
-  # xattr-hidden probe). The content is unique so that store optimisation
-  # cannot swap the file for a link to another one.
+  # Extended attributes the build sets must not reach the host store, where
+  # later builds could read them. seccomp stops the xattr system calls but
+  # not io_uring, so only the copy-out stands in the way. The content is
+  # unique so that store optimisation cannot swap the file for a link to
+  # another one.
   e2e-output-xattr = plain aarch64Pkgs "nvb-e2e-output-xattr" {
+    PATH = aarch64Pkgs.lib.makeBinPath [ aarch64Pkgs.coreutils aarch64Pkgs.python3 ];
     args = [ "-c" ''
       mkdir "$out"
-      echo "output-xattr fixture" > "$out"/f
+      echo "carries user.nvb, set through io_uring" > "$out"/f
+      python3 ${./io_uring_setxattr.py} "$out"/f user.nvb leak
     '' ];
   };
 

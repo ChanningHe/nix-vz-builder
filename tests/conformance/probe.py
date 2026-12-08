@@ -383,17 +383,63 @@ def setuid_chmod():
         os.unlink("chmod-probe")
 
 
-def xattrat_enosys():
+def raw_syscall(nr, *args):
     libc = ctypes.CDLL(None, use_errno=True)
-    wrong = []
-    for name, nr in XATTRAT_SYSCALLS.items():
-        ctypes.set_errno(0)
-        # Arguments every one of the four accepts without side effects.
-        rc = libc.syscall(ctypes.c_long(nr), ctypes.c_long(AT_FDCWD), b".",
-                          ctypes.c_long(0), b"user.nvb", None, ctypes.c_long(0))
-        err = ctypes.get_errno()
-        if rc != -1 or err != errno.ENOSYS:
-            wrong.append(f"{name}: rc={rc} {errno.errorcode.get(err, err)}")
+    libc.syscall.restype = ctypes.c_long
+    args = [ctypes.c_long(a) if isinstance(a, int) else a for a in args]
+    ctypes.set_errno(0)
+    rc = libc.syscall(ctypes.c_long(nr), *args)
+    return rc, ctypes.get_errno()
+
+
+def syscall_mismatch(name, nr, args, want):
+    """want is the errno the call must fail with, or 0 for success with 0."""
+    rc, err = raw_syscall(nr, *args)
+    if (rc == -1 and err == want) if want else rc == 0:
+        return None
+    got = errno.errorcode.get(err, err) if rc == -1 else f"rc={rc}"
+    return f"{name}: {got}, want {errno.errorcode[want] if want else 0}"
+
+
+def xattr_syscalls():
+    # Each aarch64 xattr call by number. The store file has attributes on
+    # the host, so without the filter list and get return them; set and
+    # remove target a file of our own, which they could change.
+    store_file = os.path.realpath(sys.executable).encode()
+    own = b"xattr-syscalls-probe"
+    write_bytes(own, b"")
+    store_fd = os.open(store_file, os.O_RDONLY)
+    own_fd = os.open(own, os.O_RDWR)
+    buf = ctypes.create_string_buffer(256)
+    name, value, host_attr = b"user.nvb", b"x", b"com.apple.provenance"
+    calls = [
+        ("setxattr", 5, (own, name, value, 1, 0), errno.ENOTSUP),
+        ("lsetxattr", 6, (own, name, value, 1, 0), errno.ENOTSUP),
+        ("fsetxattr", 7, (own_fd, name, value, 1, 0), errno.ENOTSUP),
+        ("getxattr", 8, (store_file, host_attr, buf, len(buf)), errno.ENOTSUP),
+        ("lgetxattr", 9, (store_file, host_attr, buf, len(buf)), errno.ENOTSUP),
+        ("fgetxattr", 10, (store_fd, host_attr, buf, len(buf)), errno.ENOTSUP),
+        ("listxattr", 11, (store_file, buf, len(buf)), 0),
+        ("llistxattr", 12, (store_file, buf, len(buf)), 0),
+        ("flistxattr", 13, (store_fd, buf, len(buf)), 0),
+        ("removexattr", 14, (own, name), errno.ENOTSUP),
+        ("lremovexattr", 15, (own, name), errno.ENOTSUP),
+        ("fremovexattr", 16, (own_fd, name), errno.ENOTSUP),
+    ]
+    try:
+        wrong = [m for m in (syscall_mismatch(*c) for c in calls) if m]
+    finally:
+        os.close(store_fd)
+        os.close(own_fd)
+        os.unlink(own)
+    check(not wrong, ", ".join(wrong))
+
+
+def xattrat_enosys():
+    # Arguments every one of the four accepts without side effects.
+    args = (AT_FDCWD, b".", 0, b"user.nvb", None, 0)
+    wrong = [m for m in (syscall_mismatch(name, nr, args, errno.ENOSYS)
+                         for name, nr in XATTRAT_SYSCALLS.items()) if m]
     check(not wrong, ", ".join(wrong))
 
 
@@ -416,6 +462,7 @@ ENV_PROBES = [
     ("argv0", argv0),
     ("xattr-hidden", xattr_hidden),
     ("setuid-chmod", setuid_chmod),
+    ("xattr-syscalls", xattr_syscalls),
     ("xattrat-enosys", xattrat_enosys),
 ]
 

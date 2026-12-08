@@ -19,6 +19,7 @@ aarch64/tmp-on-scratch PASS
 aarch64/argv0 PASS
 aarch64/xattr-hidden PASS
 aarch64/setuid-chmod PASS
+aarch64/xattr-syscalls PASS
 aarch64/xattrat-enosys PASS
 aarch64/mode0-create@build PASS
 aarch64/mode0-create@out PASS
