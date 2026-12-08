@@ -1,12 +1,10 @@
 # Derivations built by tests/run-e2e.sh. None of them is in any binary cache,
 # so every one is a real VM build.
-#
-# No derivation name or output path here may contain "kvm": the kvm-rejected
-# check greps the log for a nix-vz-builder line mentioning kvm.
 { aarch64Pkgs, x86_64Pkgs }:
 let
   # Every byte class that shell quoting or env(1) could mangle.
   roundtrip = "single ' double \" back ` dollar $HOME brace \${x} backslash \\ tab \t newline\n  spaces  utf8 é 日本 trailing\n";
+  passed = "passed as a file\n";
 
   plain = pkgs: name: attrs: derivation ({
     inherit name;
@@ -21,11 +19,14 @@ let
     NVB_EXPECT_MACHINE = machine;
     NVB_ROUNDTRIP = roundtrip;
     NVB_ROUNDTRIP_EXPECTED = builtins.toFile "nvb-roundtrip-expected" roundtrip;
+    passAsFile = [ "nvbPassed" ];
+    nvbPassed = passed;
+    NVB_PASSED_EXPECTED = passed;
     # The tree after the probes is what run-e2e.sh checks for output
     # integrity in the host store.
     args = [ "-c" ''
       mkdir "$out"
-      python3 ${./probe.py}
+      NVB_BUILDER_ARGV0=$0 python3 ${./probe.py}
       cd "$out"
       echo data > data
       ln data data-hardlink
@@ -48,6 +49,13 @@ in
   e2e-conformance = conformance aarch64Pkgs "aarch64" "";
   e2e-conformance-x86 = conformance x86_64Pkgs "x86_64" "identity cp-no-preserve@out arch";
 
+  # Ends with a program whose files the kernel releases a moment after it
+  # exits: what the quiet-shutdown check needs to catch a guest that powers
+  # off too early.
+  e2e-late-release = plain aarch64Pkgs "nvb-e2e-late-release" {
+    args = [ "-c" "echo hi > $out; ${aarch64Pkgs.sops}/bin/sops --version" ];
+  };
+
   e2e-plain-file = plain aarch64Pkgs "nvb-e2e-plain-file" {
     args = [ "-c" "echo hi > $out" ];
   };
@@ -58,12 +66,30 @@ in
   };
 
   # Gets a NIC and a DHCP lease like any fetcher, but produces its content
-  # locally, so it needs no Internet access.
+  # locally, so it needs no Internet access. Fails unless it has what Nix's
+  # sandbox gives a fetcher: an uplink, a resolver, TLS roots and service
+  # names.
   e2e-offline-fod = plain aarch64Pkgs "nvb-e2e-offline-fod" {
+    PATH = aarch64Pkgs.lib.makeBinPath [ aarch64Pkgs.coreutils aarch64Pkgs.python3 ];
     outputHashMode = "flat";
     outputHashAlgo = "sha256";
     outputHash = builtins.hashString "sha256" "offline fod\n";
-    args = [ "-c" "echo 'offline fod' > $out" ];
+    args = [ "-c" ''
+      fail() { echo "offline-fod: $*" >&2; exit 1; }
+      default_route=
+      while read -r _ dest _; do
+        [ "$dest" = 00000000 ] && default_route=1
+      done < /proc/net/route
+      [ -n "$default_route" ] || fail "no default route"
+      resolv=$(cat /etc/resolv.conf 2>/dev/null)
+      [[ $resolv == *nameserver* ]] || fail "no nameserver in /etc/resolv.conf"
+      for f in /etc/ssl/certs/ca-certificates.crt /etc/services /etc/nsswitch.conf; do
+        [ -s "$f" ] || fail "$f missing or empty"
+      done
+      python3 -c 'import socket; socket.getaddrinfo("localhost", "https")' \
+        || fail "getaddrinfo(localhost, https) failed"
+      echo 'offline fod' > $out
+    '' ];
   };
 
   # A process the builder leaves behind keeps swapping regular files with
@@ -89,6 +115,60 @@ in
               libc.renameat2(AT_FDCWD, b"f%d" % i, AT_FDCWD, b"s%d" % i, RENAME_EXCHANGE)
       ' &
       sleep 0.2
+    '' ];
+  };
+
+  # Names that differ only in Unicode normalization are two entries in the
+  # guest but one on APFS.
+  e2e-copy-collision = plain aarch64Pkgs "nvb-e2e-copy-collision" {
+    args = [ "-c" ''
+      mkdir "$out"
+      echo nfc > "$out"/$'caf\xc3\xa9'
+      echo nfd > "$out"/$'cafe\xcc\x81'
+    '' ];
+  };
+
+  # The host share refuses names that are not valid UTF-8. cp still copies
+  # ro/ and leaves it read-only on the host, so cleaning up the partial
+  # copy has to make it writable first.
+  e2e-copy-non-utf8 = plain aarch64Pkgs "nvb-e2e-copy-non-utf8" {
+    args = [ "-c" ''
+      mkdir "$out" "$out"/ro
+      echo ok > "$out"/ro/ok
+      chmod 555 "$out"/ro
+      echo bad > "$out"/$'bad\xffname'
+    '' ];
+  };
+
+  # 256 MiB long, one byte of data.
+  e2e-sparse-output = plain aarch64Pkgs "nvb-e2e-sparse-output" {
+    args = [ "-c" ''
+      mkdir "$out"
+      printf x > "$out"/sparse
+      truncate -s 256M "$out"/sparse
+    '' ];
+  };
+
+  e2e-symlink-output = plain aarch64Pkgs "nvb-e2e-symlink-output" {
+    args = [ "-c" "ln -s /dev/null $out" ];
+  };
+
+  # With structured attrs nothing but .attrs.json and .attrs.sh carries the
+  # derivation to the builder; both are in the host build dir.
+  e2e-structured-attrs = plain aarch64Pkgs "nvb-e2e-structured-attrs" {
+    __structuredAttrs = true;
+    nvbMarker = "from .attrs.json";
+    args = [ "-c" ''
+      exec ${aarch64Pkgs.python3}/bin/python3 -c '
+      import json, os
+      with open(os.environ["NIX_ATTRS_JSON_FILE"]) as f:
+          attrs = json.load(f)
+      marker = attrs.get("nvbMarker")
+      if marker != "from .attrs.json":
+          raise SystemExit(f"nvbMarker in .attrs.json is {marker!r}")
+      with open(attrs["outputs"]["out"], "w") as f:
+          f.write("structured attrs ok\n")
+      '
     '' ];
   };
 

@@ -17,9 +17,8 @@ final class VMRunner: NSObject, VZVirtualMachineDelegate {
     }
 
     /// Boot the VM and block until the guest stops. Throws on VMM-level
-    /// failure or, when `timeoutSeconds > 0`, if the guest outlives it.
-    /// Returns normally when the guest powered off.
-    func run(timeoutSeconds: Int) throws {
+    /// failure; returns normally when the guest powered off.
+    func run() throws {
         queue.async {
             self.vm.start { result in
                 if case .failure(let error) = result {
@@ -28,14 +27,7 @@ final class VMRunner: NSObject, VZVirtualMachineDelegate {
                 }
             }
         }
-        if timeoutSeconds > 0 {
-            if finished.wait(timeout: .now() + .seconds(timeoutSeconds)) == .timedOut {
-                queue.async { self.vm.stop { _ in } }
-                throw NVBError("build VM exceeded timeout of \(timeoutSeconds)s")
-            }
-        } else {
-            finished.wait()
-        }
+        finished.wait()
         if let failure {
             throw failure
         }

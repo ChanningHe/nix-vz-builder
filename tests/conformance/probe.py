@@ -16,6 +16,9 @@ Environment:
     NVB_EXPECT_MACHINE      expected `uname -m`
     NVB_ROUNDTRIP           derivation attribute with awkward bytes
     NVB_ROUNDTRIP_EXPECTED  store file holding the exact expected bytes
+    nvbPassedPath           file Nix wrote for the passAsFile attribute
+    NVB_PASSED_EXPECTED     the bytes that file must hold
+    NVB_BUILDER_ARGV0       the builder's $0
 """
 
 import os
@@ -34,6 +37,15 @@ STDIN_WAIT_SECONDS = 2
 MIN_NOFILE = 65536
 SANDBOX_UID = 1000
 SANDBOX_GID = 100
+# NixOS's defaults, which Nix's Linux builders run under; ASLR is off there
+# because Nix sets ADDR_NO_RANDOMIZE for every builder.
+SYSCTLS = {
+    "vm/max_map_count": 1048576,
+    "fs/inotify/max_user_instances": 524288,
+    "fs/inotify/max_user_watches": 524288,
+    "kernel/pid_max": 4194304,
+    "kernel/randomize_va_space": 0,
+}
 
 
 class ProbeFailure(Exception):
@@ -239,6 +251,68 @@ def arch():
     check(machine == want, f"uname -m is {machine!r}, want {want!r}")
 
 
+def pass_as_file():
+    got = read_bytes(os.environ["nvbPassedPath"])
+    want = os.environb[b"NVB_PASSED_EXPECTED"]
+    check(got == want, f"got {got!r}, want {want!r}")
+
+
+def loopback():
+    server = socket.socket()
+    client = socket.socket()
+    try:
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        client.connect(server.getsockname())
+    finally:
+        client.close()
+        server.close()
+
+
+def no_uplink():
+    links = sorted(os.listdir("/sys/class/net"))
+    check(links == ["lo"], f"network devices: {links}")
+
+
+def meminfo_bytes(field):
+    with open("/proc/meminfo") as f:
+        for line in f:
+            name, value = line.split(":", 1)
+            if name == field:
+                return int(value.split()[0]) * 1024
+    raise ProbeFailure(f"{field} missing from /proc/meminfo")
+
+
+def scratch():
+    swap = meminfo_bytes("SwapTotal")
+    mem = meminfo_bytes("MemTotal")
+    st = os.statvfs(os.environ["NIX_BUILD_TOP"])
+    build_fs = st.f_blocks * st.f_frsize
+    check(swap > 0, "no swap")
+    check(build_fs > mem, f"build dir filesystem holds {build_fs} bytes, MemTotal is {mem}")
+
+
+def sysctl():
+    wrong = []
+    for key, want in SYSCTLS.items():
+        with open(f"/proc/sys/{key}") as f:
+            got = int(f.read())
+        if got != want:
+            wrong.append(f"{key}={got} (want {want})")
+    check(not wrong, ", ".join(wrong))
+
+
+def tmp_on_scratch():
+    tmp = os.stat("/tmp").st_dev
+    build = os.stat(os.environ["NIX_BUILD_TOP"]).st_dev
+    check(tmp == build, f"/tmp is on device {tmp}, the build dir on {build}")
+
+
+def argv0():
+    got = os.environ["NVB_BUILDER_ARGV0"]
+    check(got == "bash", f"builder argv[0] is {got!r}")
+
+
 ENV_PROBES = [
     ("identity", identity),
     ("stdin-eof", stdin_eof),
@@ -249,6 +323,13 @@ ENV_PROBES = [
     ("boundary", boundary),
     ("env-roundtrip", env_roundtrip),
     ("arch", arch),
+    ("pass-as-file", pass_as_file),
+    ("loopback", loopback),
+    ("no-uplink", no_uplink),
+    ("scratch", scratch),
+    ("sysctl", sysctl),
+    ("tmp-on-scratch", tmp_on_scratch),
+    ("argv0", argv0),
 ]
 
 

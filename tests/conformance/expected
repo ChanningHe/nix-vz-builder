@@ -10,6 +10,13 @@ aarch64/openpty PASS
 aarch64/boundary PASS
 aarch64/env-roundtrip PASS
 aarch64/arch PASS
+aarch64/pass-as-file PASS
+aarch64/loopback PASS
+aarch64/no-uplink PASS
+aarch64/scratch PASS
+aarch64/sysctl PASS
+aarch64/tmp-on-scratch PASS
+aarch64/argv0 PASS
 aarch64/mode0-create@build PASS
 aarch64/mode0-create@out PASS
 aarch64/piped-patch@build PASS
@@ -43,3 +50,9 @@ kvm-rejected@structured PASS
 fixture-aarch64 PASS
 fixture-x86_64 PASS
 fixture-fail PASS
+copy-collision PASS
+copy-non-utf8 PASS
+sparse-output PASS
+symlink-output PASS
+structured-attrs PASS
+quiet-shutdown PASS

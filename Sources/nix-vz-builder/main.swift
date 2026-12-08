@@ -20,14 +20,15 @@ func main() -> Int32 {
     do {
         let options = try Options.parse(Array(CommandLine.arguments.dropFirst()))
         let request = try BuildRequest.load(from: options.buildRequestPath)
-        let attrs = request.structuredAttrs(debug: { if options.debug { log($0) } })
+        let debug: (String) -> Void = { if options.debug { log($0) } }
+        let attrs = request.structuredAttrs(debug: debug)
         // Without /dev/kvm, qemu silently falls back to TCG and a NixOS test
         // crawls for hours instead of failing.
         if request.requiredSystemFeatures(structuredAttrs: attrs).contains("kvm") {
             throw NVBError("derivation requires system feature 'kvm', which this builder does not provide (no nested virtualization in the build VM)")
         }
-        let control = try ControlDir.create(for: request, options: options)
         let network = request.isFixedOutput(structuredAttrs: attrs)
+        let control = try ControlDir.create(for: request, options: options, network: network, debug: debug)
         let console = ConsoleRelay()
         let configuration = try VMConfig.make(request: request, options: options, control: control, network: network, console: console)
         console.start()
@@ -43,10 +44,10 @@ func main() -> Int32 {
             log("starting \(request.system) VM (cpus=\(options.cpus), memory=\(options.memoryBytes), network=\(network)) for \(request.outputs.values.sorted().first ?? "?")")
         }
 
-        try VMRunner(configuration: configuration).run(timeoutSeconds: options.timeoutSeconds)
+        try VMRunner(configuration: configuration).run()
 
         guard let exitCode = control.readExitCode() else {
-            log("guest stopped without reporting an exit code (boot or mount failure?); rerun with --debug for the guest console")
+            log("guest stopped without reporting an exit code (boot or mount failure?); rerun with --debug (nix-darwin: programs.nix-vz-builder.debug = true) for the guest console")
             return 1
         }
         if exitCode != 0 {

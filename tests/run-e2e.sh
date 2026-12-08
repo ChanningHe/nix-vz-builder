@@ -5,8 +5,9 @@
 #
 # The throwaway store lives on a case-sensitive sparse image under .build/:
 # a case-insensitive store breaks substitution (ncurses terminfo names
-# collide). NVB_E2E_STORE=<dir> uses an existing directory instead; it is
-# wiped first. NVB_E2E_TIMEOUT bounds all store builds together (seconds).
+# collide). NVB_E2E_STORE=<dir> uses a directory instead; it is wiped first,
+# but only if it is empty or was made by this script. NVB_E2E_TIMEOUT bounds
+# all store builds together (seconds).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,9 +20,15 @@ MOUNTPOINT=$WORK/mnt
 IMAGE_SIZE=20g
 TOTAL_TIMEOUT=${NVB_E2E_TIMEOUT:-1800}
 KILL_GRACE_SECONDS=30
+STORE_MARKER=.nvb-e2e-store
+# Several vCPUs: the guest's shutdown races virtiofs only then.
+GUEST_CPUS=4
+QUIET_GUEST_MEMORY_BYTES=$((12 << 30))
+SPARSE_FILE_MAX_KIB=1024
 
 # The host has ssh remote builders; without this x86_64 leaves the machine.
-NIX_BUILD=(nix build --extra-experimental-features 'nix-command flakes' --option builders "")
+NIX=(nix --extra-experimental-features 'nix-command flakes')
+NIX_BUILD=("${NIX[@]}" build --option builders "")
 
 mounted=""
 # shellcheck disable=SC2329 # invoked by the EXIT trap
@@ -51,9 +58,15 @@ mkdir -p "$LOGS"
 if [ -n "${NVB_E2E_STORE:-}" ]; then
   STORE=$NVB_E2E_STORE
   if [ -e "$STORE" ]; then
+    if [ -n "$(ls -A "$STORE")" ] && [ ! -e "$STORE/$STORE_MARKER" ]; then
+      echo "e2e: refusing to wipe $STORE: it is not empty and was not made by this script" >&2
+      exit 1
+    fi
     chmod -R u+w "$STORE"
     rm -rf "$STORE"
   fi
+  mkdir -p "$STORE"
+  : >"$STORE/$STORE_MARKER"
 else
   if mount | grep -qF " on $MOUNTPOINT "; then
     hdiutil detach "$MOUNTPOINT" -force -quiet
@@ -67,8 +80,12 @@ else
   STORE=$MOUNTPOINT/store
 fi
 
-EXTERNAL_BUILDERS=$(printf '[{"systems":["aarch64-linux","x86_64-linux"],"program":"%s","args":["--guest-dir","%s","--debug"]}]' \
-  "$HOST_CLI/bin/nix-vz-builder" "$GUEST")
+EXTERNAL_BUILDERS=$(printf '[{"systems":["aarch64-linux","x86_64-linux"],"program":"%s","args":["--guest-dir","%s","--cpus","%s","--debug"]}]' \
+  "$HOST_CLI/bin/nix-vz-builder" "$GUEST" "$GUEST_CPUS")
+# The shutdown race needs a guest this large and a quiet kernel console; it
+# never showed up with --debug or with the default memory.
+QUIET_BUILDERS=$(printf '[{"systems":["aarch64-linux"],"program":"%s","args":["--guest-dir","%s","--cpus","6","--memory-bytes","%s"]}]' \
+  "$HOST_CLI/bin/nix-vz-builder" "$GUEST" "$QUIET_GUEST_MEMORY_BYTES")
 DEADLINE=$((SECONDS + TOTAL_TIMEOUT))
 
 # build <log-name> <nix build args>...: out paths on stdout, log in $LOGS.
@@ -80,10 +97,10 @@ build() {
     echo "e2e: total timeout of ${TOTAL_TIMEOUT}s used up" >"$log"
     return 124
   fi
-  "$COREUTILS/bin/timeout" --kill-after="$KILL_GRACE_SECONDS" "$left" \
+  "$COREUTILS/bin/timeout" --foreground --kill-after="$KILL_GRACE_SECONDS" "$left" \
     "${NIX_BUILD[@]}" --store "$STORE" \
     --extra-experimental-features external-builders \
-    --option external-builders "$EXTERNAL_BUILDERS" \
+    --option external-builders "${BUILDERS:-$EXTERNAL_BUILDERS}" \
     --print-build-logs --no-link --print-out-paths \
     "$@" 2>"$log"
 }
@@ -96,6 +113,44 @@ record() {
 
 build_failure() {
   echo "build failed: $(grep -m1 'error:' "$LOGS/$1.log" || tail -n 1 "$LOGS/$1.log")"
+}
+
+# record_pass <check> <log-name>: a host-side check passes only if its build
+# booted a VM; an output that came from anywhere else proves nothing.
+record_pass() {
+  if grep -q 'nix-vz-builder: starting' "$LOGS/$2.log"; then
+    record "$1" PASS
+  else
+    record "$1" FAIL "no VM started"
+  fi
+}
+
+# output_left <attr>: prints what is left of the output of <attr> in the
+# store, nothing if it is neither registered nor on disk.
+output_left() {
+  local p
+  if ! p=$("${NIX[@]}" eval --raw ".#$1.outPath"); then
+    echo "cannot evaluate the output path"
+  elif "${NIX[@]}" path-info --store "$STORE" "$p" >/dev/null 2>&1; then
+    echo "$p is valid"
+  elif [ -e "$STORE$p" ] || [ -L "$STORE$p" ]; then
+    echo "$p left on disk"
+  fi
+}
+
+# check_copy_refused <check> <attr> <log text>: the build must fail while
+# copying its output to the host store, and leave nothing behind.
+check_copy_refused() {
+  local left
+  if build "$1" ".#$2" >/dev/null; then
+    record "$1" FAIL "build succeeded"
+  elif ! grep -q "$3" "$LOGS/$1.log"; then
+    record "$1" FAIL "no '$3' in the log; $(build_failure "$1")"
+  elif left=$(output_left "$2") && [ -n "$left" ]; then
+    record "$1" FAIL "$left"
+  else
+    record_pass "$1" "$1"
+  fi
 }
 
 # probe_results <system> <log-name>: record the PROBE lines of a build log.
@@ -124,7 +179,7 @@ check_conformance() {
   local out problem
   if out=$(build conformance-aarch64 .#e2e-conformance); then
     problem=$(integrity_problem "$STORE$out")
-    if [ -z "$problem" ]; then record out-integrity PASS; else record out-integrity FAIL "$problem"; fi
+    if [ -z "$problem" ]; then record_pass out-integrity conformance-aarch64; else record out-integrity FAIL "$problem"; fi
   else
     record out-integrity FAIL "$(build_failure conformance-aarch64)"
   fi
@@ -144,7 +199,7 @@ check_leftover_process() {
   links=$(find "$STORE$out" -type l | wc -l | tr -d ' ')
   foreign=$(find "$STORE$out" -type f -exec grep -L '^benign$' {} + | wc -l | tr -d ' ')
   if [ "$files" = 400 ] && [ "$links" = 400 ] && [ "$foreign" = 0 ]; then
-    record leftover-process PASS
+    record_pass leftover-process leftover-process
   else
     record leftover-process FAIL "$files files, $links symlinks, $foreign files with foreign content (want 400, 400, 0)"
   fi
@@ -158,7 +213,7 @@ check_content() {
   elif [ ! -f "$STORE$out" ] || [ "$(cat "$STORE$out")" != "$3" ]; then
     record "$1" FAIL "$out is not a file containing '$3'"
   else
-    record "$1" PASS
+    record_pass "$1" "$1"
   fi
 }
 
@@ -168,17 +223,18 @@ check_multi_output() {
     record multi-output FAIL "$(build_failure multi-output)"
     return
   fi
-  contents=$(for p in $outs; do cat "$STORE$p"; done | sort | tr '\n' ' ')
-  if [ "$contents" = "dev out " ]; then record multi-output PASS; else record multi-output FAIL "outputs hold '$contents'"; fi
+  contents=$(for p in $outs; do cat "$STORE$p"; done | sort | tr '\n' ' ') || true
+  if [ "$contents" = "dev out " ]; then record_pass multi-output multi-output; else record multi-output FAIL "outputs hold '$contents'"; fi
 }
 
-# Nix only hands a kvm derivation to a builder whose system-features list
-# kvm; claim it so the request reaches nix-vz-builder, which must refuse.
+# With this single-user throwaway store Nix dispatches a kvm derivation only
+# if system-features lists kvm (through the daemon it does not need to);
+# claim it so the request reaches nix-vz-builder, which must refuse.
 check_kvm_rejected() {
   local name=kvm-rejected@$1 log=kvm-$1
   if build "$log" --option extra-system-features kvm ".#$2" >/dev/null; then
     record "$name" FAIL "build succeeded"
-  elif grep -q 'nix-vz-builder:.*kvm' "$LOGS/$log.log"; then
+  elif grep -q 'nix-vz-builder: error:.*kvm' "$LOGS/$log.log"; then
     record "$name" PASS
   else
     record "$name" FAIL "no nix-vz-builder error mentioning kvm; $(build_failure "$log")"
@@ -191,8 +247,8 @@ check_fixture_arch() {
     record "$1" FAIL "$(build_failure "$1")"
     return
   fi
-  arch=$(cat "$STORE$out/arch")
-  if [ "$arch" = "$3" ]; then record "$1" PASS; else record "$1" FAIL "arch is '$arch'"; fi
+  arch=$(cat "$STORE$out/arch" 2>/dev/null) || true
+  if [ "$arch" = "$3" ]; then record_pass "$1" "$1"; else record "$1" FAIL "arch is '$arch'"; fi
 }
 
 # The build must fail with the builder's exit code, and the last log line
@@ -210,8 +266,45 @@ check_fixture_fail() {
   elif ! grep -q "exit code 7" "$log"; then
     record fixture-fail FAIL "wrong or missing exit code"
   else
-    record fixture-fail PASS
+    record_pass fixture-fail fixture-fail
   fi
+}
+
+check_sparse_output() {
+  local out kib
+  if ! out=$(build sparse-output .#e2e-sparse-output); then
+    record sparse-output FAIL "$(build_failure sparse-output)"
+    return
+  fi
+  kib=$(du -k "$STORE$out/sparse" | cut -f1)
+  if [ "$kib" -lt "$SPARSE_FILE_MAX_KIB" ]; then
+    record_pass sparse-output sparse-output
+  else
+    record sparse-output FAIL "256 MiB file with 1 byte of data takes $kib KiB on the host"
+  fi
+}
+
+check_symlink_output() {
+  local out
+  if ! out=$(build symlink-output .#e2e-symlink-output); then
+    record symlink-output FAIL "$(build_failure symlink-output)"
+  elif [ ! -L "$STORE$out" ] || [ "$(readlink "$STORE$out")" != /dev/null ]; then
+    record symlink-output FAIL "$out is not a symlink to /dev/null"
+  else
+    record_pass symlink-output symlink-output
+  fi
+}
+
+# Kernel messages of every VM run above: virtio-fs requests failing at
+# shutdown mean the guest powered off before the share was drained.
+check_quiet_shutdown() {
+  local noisy
+  if ! BUILDERS=$QUIET_BUILDERS build late-release .#e2e-late-release >/dev/null; then
+    record quiet-shutdown FAIL "$(build_failure late-release)"
+    return
+  fi
+  noisy=$(grep -l 'virtio-fs:.*failed' "$LOGS"/*.log | xargs -n1 basename | tr '\n' ' ') || true
+  if [ -z "$noisy" ]; then record quiet-shutdown PASS; else record quiet-shutdown FAIL "in $noisy"; fi
 }
 
 check_conformance
@@ -224,6 +317,12 @@ check_kvm_rejected structured e2e-feature-reject-structured
 check_fixture_arch fixture-aarch64 e2e-fixture aarch64
 check_fixture_arch fixture-x86_64 e2e-fixture-x86 x86_64
 check_fixture_fail
+check_copy_refused copy-collision e2e-copy-collision 'File exists'
+check_copy_refused copy-non-utf8 e2e-copy-non-utf8 'cannot copy output'
+check_sparse_output
+check_symlink_output
+check_content structured-attrs e2e-structured-attrs "structured attrs ok"
+check_quiet_shutdown
 
 echo
 echo "== summary (logs in $LOGS)"

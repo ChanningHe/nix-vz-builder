@@ -9,19 +9,23 @@ struct Options {
     var memoryBytes: UInt64
     var scratchBytes: Int
     var debug: Bool
-    var timeoutSeconds: Int
     var buildRequestPath: String
 
+    static let defaultCPUs = 4
     static let defaultMemoryBytes: UInt64 = 8 << 30
     static let defaultScratchBytes = 32 << 30
+    /// The scratch image is a disk image (whole 512-byte sectors) and holds
+    /// /build plus the new outputs; below this even trivial builds fail in
+    /// ways that do not point at the limit.
+    static let scratchGranularity = 1 << 20
+    static let minimumScratchBytes = 64 << 20
 
     static func parse(_ arguments: [String]) throws -> Options {
         let environment = ProcessInfo.processInfo.environment
         var guestDir = environment["NVB_GUEST_DIR"]
-        var cpus = try parseEnvInt(environment, "NVB_CPUS", default: 1) { $0 > 0 }
+        var cpus = try parseEnvInt(environment, "NVB_CPUS", default: defaultCPUs) { $0 > 0 }
         var memoryBytes = try parseEnvUInt(environment, "NVB_MEMORY_BYTES", default: defaultMemoryBytes) { $0 > 0 }
         var scratchBytes = try parseEnvInt(environment, "NVB_SCRATCH_BYTES", default: defaultScratchBytes) { $0 > 0 }
-        var timeoutSeconds = try parseEnvInt(environment, "NVB_TIMEOUT", default: 0) { $0 >= 0 }
         var debug = environment["NVB_DEBUG"] == "1"
 
         var positional: [String] = []
@@ -46,11 +50,6 @@ struct Options {
                     throw NVBError("--scratch-bytes requires a positive integer")
                 }
                 scratchBytes = n
-            case "--timeout":
-                guard let value = iterator.next(), let n = Int(value), n >= 0 else {
-                    throw NVBError("--timeout requires a non-negative integer (seconds; 0 = unlimited)")
-                }
-                timeoutSeconds = n
             case "--debug":
                 debug = true
             default:
@@ -61,7 +60,7 @@ struct Options {
 
         // Nix appends the build.json path as the final argument.
         guard let requestPath = positional.last else {
-            throw NVBError("usage: nix-vz-builder [--guest-dir DIR] [--cpus N] [--memory-bytes N] [--scratch-bytes N] [--timeout S] [--debug] <build.json>")
+            throw NVBError("usage: nix-vz-builder [--guest-dir DIR] [--cpus N] [--memory-bytes N] [--scratch-bytes N] [--debug] <build.json>")
         }
         guard let resolvedGuestDir = guestDir else {
             throw NVBError("no guest directory: pass --guest-dir or set NVB_GUEST_DIR")
@@ -71,9 +70,8 @@ struct Options {
             guestDir: resolvedGuestDir,
             cpus: clampCPUs(cpus),
             memoryBytes: clampMemory(memoryBytes),
-            scratchBytes: scratchBytes,
+            scratchBytes: try roundScratch(scratchBytes),
             debug: debug,
-            timeoutSeconds: timeoutSeconds,
             buildRequestPath: requestPath
         )
     }
@@ -88,6 +86,16 @@ struct Options {
         guard let raw = env[key] else { return fallback }
         guard let n = UInt64(raw), valid(n) else { throw NVBError("\(key) is not a valid value: \(raw)") }
         return n
+    }
+
+    /// Rounds up to whole MiB and enforces the minimum.
+    static func roundScratch(_ requested: Int) throws -> Int {
+        guard requested >= minimumScratchBytes else {
+            throw NVBError("--scratch-bytes (nix-darwin: scratchBytes) must be at least \(minimumScratchBytes) (64 MiB), got \(requested)")
+        }
+        let (padded, overflow) = requested.addingReportingOverflow(scratchGranularity - 1)
+        guard !overflow else { throw NVBError("--scratch-bytes is too large: \(requested)") }
+        return padded / scratchGranularity * scratchGranularity
     }
 
     static func clampCPUs(_ requested: Int) -> Int {

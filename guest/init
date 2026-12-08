@@ -11,8 +11,10 @@
 #     run as nixbld (uid 1000, gid 100)
 #   - /nvb/top/.nvb/outputs: the output store paths, one per line
 #   - /dev/vda: sparse scratch image used as swap; kernel cmdline
-#     nvb.scratch=<bytes> sizes the tmpfs at /nvb/local holding /build and
-#     the overlay's upper layer
+#     nvb.scratch=<bytes> sizes the tmpfs at /nvb/local holding /build, /tmp
+#     and the overlay's upper layer
+#   - with nvb.net=1, /nvb/top/.nvb/ca-certificates.crt and
+#     /nvb/top/.nvb/services, when the host has them
 #   - the build's exit code is written to /nvb/top/.nvb/exit-code; the host
 #     treats a missing file as an infrastructure failure
 #   - kernel cmdline flag nvb.rosetta=1 enables the Rosetta binfmt handler
@@ -33,7 +35,6 @@ bb mount -t devtmpfs dev /dev || die "mount /dev"
 bb mkdir -p /dev/pts /dev/shm
 bb mount -t devpts devpts /dev/pts || die "mount /dev/pts"
 bb mount -t tmpfs -o mode=1777 shm /dev/shm || die "mount /dev/shm"
-bb mount -t tmpfs -o mode=1777 tmp /tmp || die "mount /tmp"
 bb ln -sf /proc/self/fd /dev/fd
 bb ln -sf /proc/self/fd/0 /dev/stdin
 bb ln -sf /proc/self/fd/1 /dev/stdout
@@ -83,8 +84,10 @@ bb mount -t tmpfs -o "size=$scratch,mode=755" local /nvb/local \
   || die "mount /nvb/local"
 
 bb mount -t virtiofs nix-store /nvb/store || die "mount nix-store share"
-bb mkdir /nvb/local/store /nvb/local/work /nvb/local/build \
+bb mkdir /nvb/local/store /nvb/local/work /nvb/local/build /nvb/local/tmp \
   || die "create /nvb/local dirs"
+bb chmod 1777 /nvb/local/tmp || die "chmod /tmp"
+bb mount -o bind /nvb/local/tmp /tmp || die "bind /tmp"
 # The upper dir's owner and mode become those of /nix/store, and only when
 # set before the overlay is mounted. Sticky like the real store: nixbld
 # creates its outputs but cannot remove anything else.
@@ -99,7 +102,9 @@ bb chown -Rh 1000:100 /nvb/local/build || die "chown build dir"
 bb chmod 700 /nvb/local/build || die "chmod build dir"
 bb mount -o bind /nvb/local/build /build || die "bind /build"
 
+rosetta=
 if bb grep -q 'nvb\.rosetta=1' /proc/cmdline; then
+  rosetta=/run/rosetta
   bb mkdir -p /run/rosetta
   bb mount -t virtiofs rosetta /run/rosetta || die "mount rosetta share"
   bb mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc \
@@ -135,6 +140,18 @@ if bb grep -q 'nvb\.net=1' /proc/cmdline; then
     echo "nvb-init: warning: DHCP failed, network fetch will not work" >&2
     bb ip link >&2
   fi
+  # What Nix's sandbox gives a fixed-output build: TLS roots, service names
+  # and the resolver order.
+  if [ -f /nvb/top/.nvb/ca-certificates.crt ]; then
+    bb mkdir -p /etc/ssl/certs || die "create /etc/ssl/certs"
+    bb cp /nvb/top/.nvb/ca-certificates.crt /etc/ssl/certs/ \
+      || die "install CA bundle"
+  fi
+  if [ -f /nvb/top/.nvb/services ]; then
+    bb cp /nvb/top/.nvb/services /etc/services || die "install /etc/services"
+  fi
+  printf 'hosts: files dns\nservices: files\n' > /etc/nsswitch.conf \
+    || die "write /etc/nsswitch.conf"
   if bb grep -q 'nvb\.debug=1' /proc/cmdline; then
     echo "nvb-init: network state:" >&2
     bb ip -4 addr show eth0 >&2
@@ -145,6 +162,15 @@ fi
 
 bb cp /nvb/top/.nvb/run.sh /run/run.sh || die "copy run.sh"
 bb chmod 555 /run/run.sh || die "chmod run.sh"
+
+# NixOS's limits, which Nix's Linux builders run under, and no ASLR: Nix
+# sets ADDR_NO_RANDOMIZE for every builder.
+for setting in vm/max_map_count=1048576 \
+    fs/inotify/max_user_instances=524288 fs/inotify/max_user_watches=524288 \
+    kernel/pid_max=4194304 kernel/randomize_va_space=0; do
+  echo "${setting#*=}" > "/proc/sys/${setting%%=*}" \
+    || die "set sysctl ${setting%%=*}"
+done
 
 # Foreground, so $? is the builder's own exit status. chpst aborts rather
 # than run the build as root if it cannot switch to nixbld.
@@ -163,18 +189,37 @@ if [ "$ec" != 0 ] && bb df -Pk /nvb/local \
 fi
 
 # Outputs live in the overlay's upper layer until here. An output missing
-# there is left to Nix, which reports it.
+# there is left to Nix, which reports it. $copied lists, one per line, the
+# outputs this run created in the host store.
+copied=
 if [ "$ec" = 0 ]; then
   while IFS= read -r out; do
     name=${out##*/}
     case $name in ''|.*) die "bad output path in outputs file: $out" ;; esac
     src=/nvb/local/store/$name
+    dst=/nvb/store/$name
     [ -e "$src" ] || [ -L "$src" ] || continue
+    # Nix deletes invalid leftovers before a build, so this is a valid path
+    # that must be neither merged into nor removed.
+    if [ -e "$dst" ] || [ -L "$dst" ]; then
+      echo "nvb-init: cannot copy output $out: it already exists in the host store" >&2
+      ec=1
+      continue
+    fi
     # The host share refuses to create a file its owner cannot read. Nix
     # resets modes to 0444/0555 when it registers the output anyway.
-    [ -L "$src" ] || bb chmod -R u+r "$src" || die "make output $name readable"
-    if ! bb cp -a "$src" /nvb/store/; then
-      echo "nvb-init: cannot copy output $out to the host store: the host filesystem does not support something in it (see the cp error above)" >&2
+    if [ ! -L "$src" ] && ! bb chmod -R u+r "$src"; then
+      echo "nvb-init: cannot copy output $out: cannot make it readable" >&2
+      ec=1
+      continue
+    fi
+    copied="$copied$name
+"
+    # GNU cp creates every entry of a new directory exclusively, so two
+    # names the host filesystem treats as one (Unicode normalization, and
+    # case on a case-insensitive volume) fail the copy instead of merging.
+    if ! /nvb/bin/cp -a --sparse=always "$src" /nvb/store/; then
+      echo "nvb-init: cannot copy output $out to the host store: the host filesystem does not support something in it, such as a file name that is not UTF-8 or two names that differ only in Unicode normalization or case; see the cp error above" >&2
       ec=1
     fi
   done < /nvb/top/.nvb/outputs
@@ -189,6 +234,38 @@ if [ -n "$io_errors" ]; then
   [ "$ec" = 0 ] && ec=1
 fi
 
+# Nix does not register the outputs of a failed build; leave no partial
+# copy of them in the host store either. The host enforces the copied
+# directory modes on our unlinks.
+if [ "$ec" != 0 ]; then
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    [ -L "/nvb/store/$name" ] || bb chmod -R u+w "/nvb/store/$name"
+    bb rm -rf "/nvb/store/$name"
+  done <<EOF
+$copied
+EOF
+fi
+
 echo "$ec" > /nvb/top/.nvb/exit-code
 bb sync
+
+# The kernel releases the builder's virtiofs files a few milliseconds after
+# their last user is gone; powering off before that fails the queued
+# requests (virtio_fs_enqueue_req() failed -5). Unmounting waits for the
+# release, so retry while a mount is busy, within one budget for all.
+# Rosetta's binfmt entry holds its share open.
+if [ -n "$rosetta" ]; then
+  echo -1 > /proc/sys/fs/binfmt_misc/rosetta
+fi
+umount_tries=500
+for mnt in /build /tmp /nix/store /nvb/store /nvb/top $rosetta; do
+  until bb umount "$mnt" 2>/dev/null; do
+    umount_tries=$((umount_tries - 1))
+    if [ "$umount_tries" -le 0 ]; then
+      echo "nvb-init: warning: $mnt still busy at power-off" >&2
+      break 2
+    fi
+  done
+done
 bb poweroff -f

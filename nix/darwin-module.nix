@@ -7,6 +7,16 @@
 
 let
   cfg = config.programs.nix-vz-builder;
+  externalBuilders = builtins.toJSON [{
+    inherit (cfg) systems program;
+    args = [
+      "--guest-dir" "${cfg.guestDir}"
+      "--cpus" (toString cfg.cpus)
+      "--memory-bytes" (toString cfg.memoryBytes)
+      "--scratch-bytes" (toString cfg.scratchBytes)
+    ]
+      ++ lib.optional cfg.debug "--debug";
+  }];
 in
 {
   options.programs.nix-vz-builder = {
@@ -34,8 +44,8 @@ in
 
     cpus = lib.mkOption {
       type = lib.types.ints.positive;
-      default = 1;
-      description = "vCPU count; more than one is often slower on Virtualization.framework.";
+      default = 4;
+      description = "vCPU count of each build VM; NIX_BUILD_CORES is capped at it.";
     };
 
     memoryBytes = lib.mkOption {
@@ -52,14 +62,8 @@ in
         directory and the new outputs until they are copied to the store. It
         is backed by a sparse file in the build's temporary directory that
         only takes the space actually written. Builds needing more fail
-        with ENOSPC.
+        with ENOSPC. At least 64 MiB; rounded up to a whole MiB.
       '';
-    };
-
-    timeout = lib.mkOption {
-      type = lib.types.ints.unsigned;
-      default = 0;
-      description = "Seconds after which a build VM is stopped and the build fails; 0 means no limit.";
     };
 
     debug = lib.mkOption {
@@ -70,19 +74,20 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [{
+      assertion = config.nix.enable;
+      message = ''
+        programs.nix-vz-builder configures Nix through nix.settings, which
+        has no effect with nix.enable = false. Add these lines to your Nix
+        configuration by hand instead:
+          extra-experimental-features = external-builders
+          external-builders = ${externalBuilders}
+      '';
+    }];
+
     nix.settings = {
       extra-experimental-features = [ "external-builders" ];
-      external-builders = builtins.toJSON [{
-        inherit (cfg) systems program;
-        args = [
-          "--guest-dir" "${cfg.guestDir}"
-          "--cpus" (toString cfg.cpus)
-          "--memory-bytes" (toString cfg.memoryBytes)
-          "--scratch-bytes" (toString cfg.scratchBytes)
-          "--timeout" (toString cfg.timeout)
-        ]
-          ++ lib.optional cfg.debug "--debug";
-      }];
+      external-builders = externalBuilders;
     };
   };
 }
