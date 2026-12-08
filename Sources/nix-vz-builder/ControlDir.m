@@ -108,6 +108,12 @@ static NSString *_Nullable RunScript(NVBBuildRequest *request, NSInteger cpus, N
             return nil;
         }
     }
+    for (NSString *argument in [@[request.builder] arrayByAddingObjectsFromArray:request.args]) {
+        if (ContainsUnit(argument, 0)) {
+            *error = NVBError(@"the builder or one of its arguments contains a NUL character, which a command line cannot carry");
+            return nil;
+        }
+    }
     NSMutableDictionary<NSString *, NSString *> *environment = [request.env mutableCopy];
     NSString *cores = environment[@"NIX_BUILD_CORES"];
     if (cores) {
