@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Host CLI cases that need no VM: how it reads an untrusted build request and
 # what run.sh it writes. A --guest-dir that does not exist makes the CLI stop
-# after writing <topTmpDir>/.nvb and before booting anything.
+# after writing <topTmpDir>/.nvb and before booting anything; how that stop
+# is worded depends on the machine (CI runners cannot virtualize at all), so
+# no case looks at it.
 #
 # usage: host-cases.sh <path to nix-vz-builder>
 set -euo pipefail
@@ -53,8 +55,8 @@ script_has() {
   local name=$1 line=$2
   shift 2
   run "$@"
-  if ! grep -qF 'The boot loader is invalid' "$work/stderr"; then
-    bad "$name" "did not get as far as starting the VM"
+  if [ ! -e "$work/top/.nvb/run.sh" ]; then
+    bad "$name" "the request was not accepted: no run.sh"
   elif ! grep -qxF -- "$line" "$work/top/.nvb/run.sh"; then
     bad "$name" "run.sh lacks the line: $line"
   else
