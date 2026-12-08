@@ -1,8 +1,10 @@
 #!/bin/sh
-# Static checks: evaluation, both packages, shell lint. `just test` boots VMs.
+# Checks that need no VM: evaluation, both packages, the host CLI's handling
+# of build requests, shell lint. `just test` boots VMs.
 set -eu
 cd "$(dirname "$0")/.."
 nix flake check --no-build
 nix build --no-link --option builders "" .#host-cli .#guest
-nix run nixpkgs#shellcheck -- tests/run-e2e.sh
+tests/host-cases.sh "$(nix build --no-link --print-out-paths --option builders "" .#host-cli)/bin/nix-vz-builder"
+nix run nixpkgs#shellcheck -- tests/run-e2e.sh tests/host-cases.sh
 nix run nixpkgs#shellcheck -- -s sh -e SC1125 guest/init

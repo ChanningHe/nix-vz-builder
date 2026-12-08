@@ -6,6 +6,7 @@
 , runCommand
 , cpio
 , xz
+, patchelf
 , busyboxStatic
 , muslPkgs
 , kernelModules
@@ -23,7 +24,7 @@ let
 in
 runCommand "nvb-initramfs"
 {
-  nativeBuildInputs = [ cpio xz ];
+  nativeBuildInputs = [ cpio xz patchelf ];
 } ''
   root=$PWD/root
   mkdir -p $root/bin $root/dev $root/proc $root/sys $root/tmp $root/etc \
@@ -51,6 +52,16 @@ runCommand "nvb-initramfs"
   cp -L ${lib.getLib muslPkgs.acl}/lib/libacl.so.1 $tools/libacl.so.1
   cp -L ${lib.getLib muslPkgs.attr}/lib/libattr.so.1 $tools/libattr.so.1
   chmod 0755 $tools/*
+  # Nothing may be loaded from outside this directory: the store paths in
+  # the binary's RUNPATH exist in the guest only until the host collects
+  # them. A library coreutils needs and the list above lacks must fail
+  # this build, not a later one.
+  patchelf --remove-rpath $tools/coreutils $tools/lib*.so.*
+  needed=$(patchelf --print-needed $tools/coreutils | LC_ALL=C sort | tr '\n' ' ')
+  if [ "$needed" != "libacl.so.1 libattr.so.1 libc.so libgmp.so.10 " ]; then
+    echo "coreutils needs '$needed'; update the libraries copied to /lib/nvb" >&2
+    exit 1
+  fi
   cat > $tools/run <<'EOF2'
 #!/bin/sh
 exec /lib/nvb/ld-musl-aarch64.so.1 --library-path /lib/nvb /lib/nvb/coreutils --coreutils-prog="''${0##*/}" "$@"

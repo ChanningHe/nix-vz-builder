@@ -112,6 +112,14 @@ static NSCharacterSet *WhiteSpace(void) {
                                                      (long)request.version, (long)SupportedVersion]);
         return nil;
     }
+    // A path with a NUL names no file, and Foundation raises an exception
+    // on one instead of returning an error.
+    for (NSString *directory in @[request.storeDir, request.realStoreDir, request.tmpDir, request.tmpDirInSandbox, request.topTmpDir]) {
+        if ([directory rangeOfString:@"\0" options:NSLiteralSearch].location != NSNotFound) {
+            *error = NVBError(@"a directory in the build request contains a NUL character");
+            return nil;
+        }
+    }
     // The guest hardcodes this layout (copies topTmpDir/build to /build).
     // Fail loudly if a future Nix changes it, rather than booting a VM
     // that fails opaquely.

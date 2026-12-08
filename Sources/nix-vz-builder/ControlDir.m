@@ -114,6 +114,12 @@ static NSString *_Nullable RunScript(NVBBuildRequest *request, NSInteger cpus, N
             return nil;
         }
     }
+    // env(1) takes a leading argument with '=' as an assignment, not as the
+    // command, and would run the builder's first argument instead.
+    if (ContainsUnit(request.builder, '=')) {
+        *error = NVBError([NSString stringWithFormat:@"builder path %@ contains \"=\", which env(1) cannot run as a command", Quoted(request.builder)]);
+        return nil;
+    }
     NSMutableDictionary<NSString *, NSString *> *environment = [request.env mutableCopy];
     NSString *cores = environment[@"NIX_BUILD_CORES"];
     if (cores) {
