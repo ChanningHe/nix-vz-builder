@@ -1,0 +1,8 @@
+#!/bin/sh
+# Static checks: evaluation, both packages, shell lint. `just test` boots VMs.
+set -eu
+cd "$(dirname "$0")/.."
+nix flake check --no-build
+nix build --no-link --option builders "" .#host-cli .#guest
+nix run nixpkgs#shellcheck -- tests/run-e2e.sh
+nix run nixpkgs#shellcheck -- -s sh -e SC1125 guest/init

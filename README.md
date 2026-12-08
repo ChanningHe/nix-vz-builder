@@ -11,9 +11,12 @@ experimental feature.
 
 ## Requirements
 
-- Apple Silicon Mac, macOS 13 or later
+- Apple Silicon Mac, macOS 14 or later
 - Nix 2.32 or later
-- nix-darwin, for the setup below
+- nix-darwin that manages Nix (`nix.enable = true`), for the setup below
+- A case-sensitive Nix store volume is recommended; check with
+  `diskutil info /nix`. On a case-insensitive one, a package whose output has
+  two file names differing only in case fails to build.
 - For `x86_64-linux` builds: Rosetta (`softwareupdate --install-rosetta` if
   it is not installed)
 
@@ -52,16 +55,18 @@ The build log shows `Linux aarch64`. Replace `aarch64-linux` with
 ```nix
 programs.nix-vz-builder = {
   enable = true;
-  cpus = 6;                                 # vCPUs per build VM, default 1
+  cpus = 6;                                 # vCPUs per build VM, default 4
   memoryBytes = 12 * 1024 * 1024 * 1024;    # RAM per build VM, default 8 GiB
   scratchBytes = 32 * 1024 * 1024 * 1024;   # build dir + new outputs, default 32 GiB
-  timeout = 0;                              # seconds before a build VM is killed, 0 = never
   debug = false;                            # keep kernel boot messages in build logs
 };
 ```
 
 `memoryBytes` and `cpus` apply to each VM, and Nix runs up to `max-jobs` of
-them at once. `scratchBytes` is a sparse file that only uses the space a
+them at once. A VM does not give memory back to macOS until its build ends,
+and the build directory lives in that memory, so keep `memoryBytes` times
+`max-jobs` within what the Mac has. Nix's own `timeout` setting stops a build
+VM that runs too long. `scratchBytes` is a sparse file that only uses the space a
 build writes and is deleted when the build ends; a build that needs more
 fails with a message naming this option.
 
@@ -80,8 +85,12 @@ fails with a message naming this option.
 - Derivations that require the `kvm` system feature, such as NixOS VM tests,
   are rejected: the build VM has no nested virtualization.
 - `i686-linux` is not supported.
-- An output containing a file name that is not valid UTF-8 cannot be copied
-  to a macOS store, and the build fails at the end with a message saying so.
+- An output cannot be copied to a macOS store if it has a file name that is
+  not valid UTF-8, or two names that differ only in Unicode normalization;
+  the build fails at the end with a message saying so.
+- Files the guest reads from the store carry the macOS extended attribute
+  `com.apple.provenance`. A build that copies extended attributes
+  (`cp --preserve=xattr`) or archives them behaves differently from Linux.
 - `--keep-failed` does not keep the build directory; it lives inside the VM.
 - The guest can read the whole host store, like a build with
   `sandbox = false`.
