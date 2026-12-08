@@ -55,4 +55,7 @@ copy-non-utf8 PASS
 sparse-output PASS
 symlink-output PASS
 structured-attrs PASS
+no-shebang-builder PASS
+builder-env PASS
+output-xattr PASS
 quiet-shutdown PASS

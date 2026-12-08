@@ -46,10 +46,11 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-echo "== building host CLI, guest and timeout(1)"
+echo "== building host CLI, guest, timeout(1) and jq"
 HOST_CLI=$("${NIX_BUILD[@]}" --no-link --print-out-paths .#host-cli)
 GUEST=$("${NIX_BUILD[@]}" --no-link --print-out-paths .#guest)
 COREUTILS=$("${NIX_BUILD[@]}" --no-link --print-out-paths --inputs-from . nixpkgs#coreutils)
+JQ=$("${NIX_BUILD[@]}" --no-link --print-out-paths --inputs-from . nixpkgs#jq.bin)
 
 rm -rf "$LOGS" "$RESULTS"
 mkdir -p "$LOGS"
@@ -125,17 +126,22 @@ record_pass() {
   fi
 }
 
-# output_left <attr>: prints what is left of the output of <attr> in the
-# store, nothing if it is neither registered nor on disk.
+# output_left <attr>: prints what is left of the outputs of <attr> in the
+# store, nothing if none is registered or on disk.
 output_left() {
-  local p
-  if ! p=$("${NIX[@]}" eval --raw ".#$1.outPath"); then
-    echo "cannot evaluate the output path"
-  elif "${NIX[@]}" path-info --store "$STORE" "$p" >/dev/null 2>&1; then
-    echo "$p is valid"
-  elif [ -e "$STORE$p" ] || [ -L "$STORE$p" ]; then
-    echo "$p left on disk"
+  local paths p
+  # shellcheck disable=SC2016 # ${o} is Nix
+  if ! paths=$("${NIX[@]}" eval --raw ".#$1" --apply 'd: toString (map (o: d.${o}.outPath) (d.outputs or [ "out" ]))'); then
+    echo "cannot evaluate the output paths"
+    return
   fi
+  for p in $paths; do
+    if "${NIX[@]}" path-info --store "$STORE" "$p" >/dev/null 2>&1; then
+      echo "$p is valid"; return
+    elif [ -e "$STORE$p" ] || [ -L "$STORE$p" ]; then
+      echo "$p left on disk"; return
+    fi
+  done
 }
 
 # check_copy_refused <check> <attr> <log text>: the build must fail while
@@ -295,6 +301,57 @@ check_symlink_output() {
   fi
 }
 
+check_no_shebang_builder() {
+  local left
+  if build no-shebang-builder .#e2e-no-shebang-builder >/dev/null; then
+    record no-shebang-builder FAIL "build succeeded"
+  elif left=$(output_left e2e-no-shebang-builder) && [ -n "$left" ]; then
+    record no-shebang-builder FAIL "$left"
+  else
+    record_pass no-shebang-builder no-shebang-builder
+  fi
+}
+
+# Every variable of the derivation reaches the builder unchanged, and no
+# shell variable is added on the way.
+check_builder_env() {
+  local out drv problem
+  if ! out=$(build builder-env .#e2e-builder-env); then
+    record builder-env FAIL "$(build_failure builder-env)"
+    return
+  fi
+  if ! drv=$("${NIX[@]}" derivation show --store "$STORE" .#e2e-builder-env); then
+    record builder-env FAIL "cannot show the derivation"
+    return
+  fi
+  # shellcheck disable=SC2016 # $vars are jq variables
+  problem=$("$JQ/bin/jq" -rn --rawfile got "$STORE$out" --argjson drv "$drv" '
+    ($got | split("\u0000") | map(select(. != ""))) as $entries
+    | ($entries | map(split("=")[0])) as $names
+    | ["SHLVL", "OPTIND", "PPID", "IFS", "_"] as $shell
+    | ([$drv.derivations[].env | to_entries[] | "\(.key)=\(.value)"] - $entries) as $missing
+    | ($shell - ($shell - $names)) as $added
+    | if $missing != [] then "missing or changed: \($missing | map(split("=")[0]) | join(" "))"
+      elif $added != [] then "added: \($added | join(" "))"
+      else empty end') || problem="cannot compare the environment"
+  if [ -z "$problem" ]; then record_pass builder-env builder-env; else record builder-env FAIL "$problem"; fi
+}
+
+check_output_xattr() {
+  local out attrs
+  if ! out=$(build output-xattr .#e2e-output-xattr); then
+    record output-xattr FAIL "$(build_failure output-xattr)"
+    return
+  fi
+  # macOS tags every file this process creates with com.apple.provenance.
+  attrs=$(/usr/bin/xattr "$STORE$out/f" | grep -vx com.apple.provenance | tr '\n' ' ') || true
+  if [ -z "$attrs" ]; then
+    record_pass output-xattr output-xattr
+  else
+    record output-xattr FAIL "extended attributes on the host: $attrs"
+  fi
+}
+
 # Kernel messages of every VM run above: virtio-fs requests failing at
 # shutdown mean the guest powered off before the share was drained.
 check_quiet_shutdown() {
@@ -322,6 +379,9 @@ check_copy_refused copy-non-utf8 e2e-copy-non-utf8 'cannot copy output'
 check_sparse_output
 check_symlink_output
 check_content structured-attrs e2e-structured-attrs "structured attrs ok"
+check_no_shebang_builder
+check_builder_env
+check_output_xattr
 check_quiet_shutdown
 
 echo

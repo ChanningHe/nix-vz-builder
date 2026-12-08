@@ -94,10 +94,10 @@ struct ControlDir {
     /// host's cores, and that many jobs in a guest with fewer vCPUs and fixed
     /// memory end in OOM kills. Nix's 0 means "all cores".
     ///
-    /// Nix runs the builder with argv[0] set to its base name. env(1) cannot
-    /// do that, so it starts a shell whose `exec -a` can. That shell resets
-    /// a few variables when it starts and exports SHLVL, so before the exec
-    /// each is set back to the derivation's value or unset.
+    /// Nix runs the builder with argv[0] set to its base name, which GNU
+    /// env's -a does too. Nothing may stand between env and the builder: a
+    /// shell would add variables and run a builder the kernel refuses
+    /// (ENOEXEC) as a script, where Nix fails the build.
     static func makeRunScript(for request: BuildRequest, cpus: Int) throws -> String {
         for key in request.env.keys {
             guard !key.isEmpty, key.first != "-",
@@ -114,23 +114,18 @@ struct ControlDir {
             .sorted { $0.key < $1.key }
             .map { shellQuote("\($0.key)=\($0.value)") }
             .joined(separator: " \\\n  ")
-        let restore = shellOwnedVariables
-            .map { name in environment[name].map { "\(name)=\(shellQuote($0))" } ?? "unset \(name)" }
-            .joined(separator: "; ")
-        let launcher = "\(restore); exec -a \"$0\" \"$@\""
         let argv0 = request.builder.split(separator: "/").last.map(String.init) ?? request.builder
-        let argv = ["/bin/sh", "-c", launcher, argv0, request.builder] + request.args
+        let argv = ([request.builder] + request.args)
+            .map(shellQuote)
+            .joined(separator: " ")
         return """
         #!/bin/sh
         cd \(shellQuote(request.tmpDirInSandbox)) || { echo "nvb: cannot enter build dir" >&2; exit 125; }
-        exec /bin/env -i \\
+        exec /bin/env -i -a \(shellQuote(argv0)) \\
           \(env) \\
-          \(argv.map(shellQuote).joined(separator: " "))
+          \(argv)
         """
     }
-
-    /// Variables busybox ash sets on startup (shell/ash.c, init()).
-    private static let shellOwnedVariables = ["IFS", "OPTIND", "PPID", "SHLVL"]
 
     func readExitCode() -> Int32? {
         guard let raw = try? String(contentsOf: exitCodeFile, encoding: .utf8),

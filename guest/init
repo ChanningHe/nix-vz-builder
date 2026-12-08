@@ -218,7 +218,9 @@ if [ "$ec" = 0 ]; then
     # GNU cp creates every entry of a new directory exclusively, so two
     # names the host filesystem treats as one (Unicode normalization, and
     # case on a case-insensitive volume) fail the copy instead of merging.
-    if ! /nvb/bin/cp -a --sparse=always "$src" /nvb/store/; then
+    # The build's xattrs stay behind: later builds would read them from the
+    # store.
+    if ! /nvb/bin/cp -a --no-preserve=xattr --sparse=always "$src" /nvb/store/; then
       echo "nvb-init: cannot copy output $out to the host store: the host filesystem does not support something in it, such as a file name that is not UTF-8 or two names that differ only in Unicode normalization or case; see the cp error above" >&2
       ec=1
     fi
@@ -235,12 +237,12 @@ if [ -n "$io_errors" ]; then
 fi
 
 # Nix does not register the outputs of a failed build; leave no partial
-# copy of them in the host store either. The host enforces the copied
-# directory modes on our unlinks.
+# copy of them in the host store either. The host checks the copied
+# directory modes when we list and unlink their entries.
 if [ "$ec" != 0 ]; then
   while IFS= read -r name; do
     [ -n "$name" ] || continue
-    [ -L "/nvb/store/$name" ] || bb chmod -R u+w "/nvb/store/$name"
+    [ -L "/nvb/store/$name" ] || bb chmod -R u+rwx "/nvb/store/$name"
     bb rm -rf "/nvb/store/$name"
   done <<EOF
 $copied

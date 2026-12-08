@@ -39,6 +39,11 @@ let
     '' ];
   };
 
+  # Executable, but a text file without "#!": execve() fails with ENOEXEC.
+  noShebang = plain aarch64Pkgs "nvb-e2e-no-shebang-file" {
+    args = [ "-c" "echo 'echo ran as a script > $out' > $out; chmod 555 $out" ];
+  };
+
   featureReject = structured: plain aarch64Pkgs "nvb-e2e-feature-reject${if structured then "-structured" else ""}" {
     requiredSystemFeatures = [ "kvm" ];
     __structuredAttrs = structured;
@@ -128,15 +133,18 @@ in
     '' ];
   };
 
-  # The host share refuses names that are not valid UTF-8. cp still copies
-  # ro/ and leaves it read-only on the host, so cleaning up the partial
-  # copy has to make it writable first.
+  # The host share refuses names that are not valid UTF-8 (in bad). cp still
+  # copies out and leaves its directories with the build's modes on the
+  # host, so cleaning up the partial copy has to restore the owner's rwx.
   e2e-copy-non-utf8 = plain aarch64Pkgs "nvb-e2e-copy-non-utf8" {
+    outputs = [ "out" "bad" ];
     args = [ "-c" ''
-      mkdir "$out" "$out"/ro
-      echo ok > "$out"/ro/ok
+      mkdir "$out" "$out"/ro "$out"/noexec "$out"/closed "$bad"
+      for d in ro noexec closed; do echo ok > "$out/$d"/f; done
       chmod 555 "$out"/ro
-      echo bad > "$out"/$'bad\xffname'
+      chmod 644 "$out"/noexec
+      chmod 0 "$out"/closed
+      echo bad > "$bad"/$'bad\xffname'
     '' ];
   };
 
@@ -169,6 +177,38 @@ in
       with open(attrs["outputs"]["out"], "w") as f:
           f.write("structured attrs ok\n")
       '
+    '' ];
+  };
+
+  # Nix fails a build whose builder the kernel cannot execute; a shell
+  # would run it as a script.
+  e2e-no-shebang-builder = derivation {
+    name = "nvb-e2e-no-shebang-builder";
+    system = "aarch64-linux";
+    builder = "${noShebang}";
+  };
+
+  # A builder that is no shell writes down its environment exactly as it
+  # got it.
+  e2e-builder-env = derivation {
+    name = "nvb-e2e-builder-env";
+    system = "aarch64-linux";
+    builder = "${aarch64Pkgs.pkgsStatic.busybox}/bin/busybox";
+    args = [ "cp" "/proc/self/environ" (placeholder "out") ];
+    nvbRoundtrip = roundtrip;
+    "nvb-not-an-identifier" = "dashed";
+    nvbEmpty = "";
+  };
+
+  # Extended attributes the build sets must not reach the host store, where
+  # later builds could read them. The content is unique so that store
+  # optimisation cannot swap the file for a link to another one.
+  e2e-output-xattr = plain aarch64Pkgs "nvb-e2e-output-xattr" {
+    PATH = aarch64Pkgs.lib.makeBinPath [ aarch64Pkgs.coreutils aarch64Pkgs.python3 ];
+    args = [ "-c" ''
+      mkdir "$out"
+      echo "carries user.nvb" > "$out"/f
+      python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user.nvb", b"leak")' "$out"/f
     '' ];
   };
 

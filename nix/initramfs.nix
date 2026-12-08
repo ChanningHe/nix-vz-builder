@@ -1,6 +1,7 @@
 # Builds the guest initramfs on the macOS host. Every Linux artifact that
-# goes in (static busybox and GNU cp, kernel modules) comes from the binary
-# cache, so no Linux builder is needed to bootstrap the builder itself.
+# goes in (static busybox and GNU coreutils, kernel modules) comes from the
+# binary cache, so no Linux builder is needed to bootstrap the builder
+# itself.
 { lib
 , runCommand
 , cpio
@@ -30,12 +31,14 @@ runCommand "nvb-initramfs"
            $root/nvb/local $root/nvb/bin $root/build $root/root $root/run
 
   cp ${busyboxStatic}/bin/busybox $root/bin/busybox
-  for applet in sh env; do
-    ln -s busybox $root/bin/$applet
-  done
-  # Only init uses it, to copy outputs out keeping their holes (busybox cp
-  # cannot); /nvb is root-only at run time.
-  cp ${coreutilsStatic}/bin/cp $root/nvb/bin/cp
+  ln -s busybox $root/bin/sh
+  # GNU coreutils, one binary dispatching on its name, for what busybox
+  # lacks: env sets the builder's argv[0] (-a), cp keeps holes and drops
+  # xattrs when init copies outputs out. Only init uses cp, so it sits in
+  # /nvb, which is root-only at run time.
+  cp ${coreutilsStatic}/bin/coreutils $root/bin/coreutils
+  ln -s coreutils $root/bin/env
+  ln -s /bin/coreutils $root/nvb/bin/cp
 
   kver=$(ls ${kernelModules}/lib/modules)
   ${lib.concatMapStringsSep "\n" (m: ''
