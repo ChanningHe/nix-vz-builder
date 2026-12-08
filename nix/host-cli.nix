@@ -1,10 +1,9 @@
-# Builds the Swift host CLI with the nixpkgs toolchain and signs it with
-# the virtualization entitlement inside the build, so the flake output is
-# directly usable as an external builder program — no Xcode, no manual
-# codesign, no /usr/local.
+# Builds the Objective-C host CLI with stdenv's clang and signs it with the
+# virtualization entitlement inside the build, so the flake output is
+# directly usable as an external builder program — no Xcode, no Swift
+# toolchain, no manual codesign, no /usr/local.
 { lib
 , stdenv
-, swift
 , rcodesign
 }:
 
@@ -12,24 +11,22 @@ stdenv.mkDerivation {
   pname = "nix-vz-builder";
   version = "0.1.0";
 
-  # Only the Swift sources and entitlements affect this build; narrowing the
+  # Only the sources and entitlements affect this build; narrowing the
   # source keeps README/guest/test edits from triggering a recompile (and
-  # avoids dragging .build/.git into the store).
+  # avoids dragging .git into the store).
   src = lib.fileset.toSource {
     root = ../.;
     fileset = lib.fileset.unions [ ../Sources ../vz.entitlements ];
   };
 
-  # The toolchain's default SDK (14.x) has every Virtualization API we
-  # use; newer SDKs (15.5) ship modulemaps swift 5.10's clang can't parse.
-  nativeBuildInputs = [ swift rcodesign ];
+  nativeBuildInputs = [ rcodesign ];
 
   buildPhase = ''
     runHook preBuild
-    swiftc -O \
-      -framework Virtualization \
+    $CC -fobjc-arc -O2 -Wall -Wextra -Werror \
+      -framework Foundation -framework Virtualization \
       -o nix-vz-builder \
-      Sources/nix-vz-builder/*.swift
+      Sources/nix-vz-builder/*.m
     runHook postBuild
   '';
 

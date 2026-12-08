@@ -2,7 +2,7 @@
 
 Compatibility: none
 
-An external builder for Nix on macOS: `Sources/` is the host CLI (Swift,
+An external builder for Nix on macOS: `Sources/` is the host CLI (Objective-C,
 Virtualization.framework), `guest/init` is PID 1 of the build VM, `nix/`
 packages both.
 
