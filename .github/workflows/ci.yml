@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "0 6 * * 1"
 
 jobs:
   build:
@@ -11,3 +13,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
       - run: ./scripts/check
+
+  # A flake that sets `inputs.nixpkgs.follows` builds this one against its
+  # own nixpkgs. The runner has no Linux builder, so this fails as soon as a
+  # Linux input of the guest is missing from the binary cache there.
+  latest-nixpkgs:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+      - run: >
+          nix build --no-link --no-write-lock-file
+          --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
+          .#host-cli .#guest
