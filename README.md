@@ -63,17 +63,20 @@ programs.nix-vz-builder = {
 ```
 
 `memoryBytes` and `cpus` apply to each VM, and Nix runs up to `max-jobs` of
-them at once. A VM does not give memory back to macOS until its build ends,
-and the build directory lives in that memory, so keep `memoryBytes` times
-`max-jobs` within what the Mac has. Nix's own `timeout` setting stops a build
-VM that runs too long. `scratchBytes` is a sparse file that only uses the space a
+them at once. A VM grows towards `memoryBytes` as the build reads the store
+and writes its build directory, and gives nothing back to macOS until the
+build ends. If the Mac runs short of memory, lower `max-jobs` or
+`memoryBytes`: a VM that needs more than `memoryBytes` swaps to its scratch
+file and gets slower, it does not fail. Nix's own `timeout` setting stops a
+build VM that runs too long. `scratchBytes` is a sparse file that only uses the space a
 build writes and is deleted when the build ends; a build that needs more
 fails with a message naming this option.
 
 ## What to expect
 
-- The build runs as the unprivileged user `nixbld` (uid 1000), on a Linux
-  filesystem local to the VM. Outputs are copied to the host store when the
+- The build runs as the unprivileged user `nixbld` (uid 1000), under the
+  same system call filter as the Nix sandbox on Linux, on a Linux filesystem
+  local to the VM. Outputs are copied to the host store when the
   build succeeds.
 - Only fixed-output derivations (fetchers) get network access.
 - If you have SSH remote builders configured, Nix sends a build to a
@@ -88,9 +91,6 @@ fails with a message naming this option.
 - An output cannot be copied to a macOS store if it has a file name that is
   not valid UTF-8, or two names that differ only in Unicode normalization;
   the build fails at the end with a message saying so.
-- Files the guest reads from the store carry the macOS extended attribute
-  `com.apple.provenance`. A build that copies extended attributes
-  (`cp --preserve=xattr`) or archives them behaves differently from Linux.
 - `--keep-failed` does not keep the build directory; it lives inside the VM.
 - The guest can read the whole host store, like a build with
   `sandbox = false`.
